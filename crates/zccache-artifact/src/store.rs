@@ -119,7 +119,7 @@ impl ArtifactIndex {
 /// WAL writer on its timer.
 pub struct ArtifactStore {
     path: NormalizedPath,
-    entries: DashMap<String, ArtifactIndex>,
+    pub(crate) entries: DashMap<String, ArtifactIndex>,
     flush_lock: Arc<zccache_core::sync::Gate>,
     /// Set when a `load_from_disk` found the blob present but unparseable.
     ///
@@ -138,11 +138,11 @@ pub struct ArtifactStore {
     /// nothing changed between the WAL's flush and the final store flush.
     /// `load_from_disk` deliberately does not set this — its inserts mirror
     /// content already on disk.
-    dirty: std::sync::atomic::AtomicBool,
-    pending: DashMap<String, ()>,
-    clear_requested: std::sync::atomic::AtomicBool,
+    pub(crate) dirty: std::sync::atomic::AtomicBool,
+    pub(crate) pending: DashMap<String, ()>,
+    pub(crate) clear_requested: std::sync::atomic::AtomicBool,
     journal_state: crate::journal::JournalState,
-    migration_requested: std::sync::atomic::AtomicBool,
+    pub(crate) migration_requested: std::sync::atomic::AtomicBool,
 }
 
 impl ArtifactStore {
@@ -454,12 +454,33 @@ impl ArtifactStore {
     /// The actual write, called with [`Self::flush_lock`] held and the dirty
     /// flag already cleared by [`Self::flush`].
     fn flush_locked(&self) -> std::io::Result<()> {
+        let pending_keys: Vec<String> = self
+            .pending
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|key| self.pending.remove(&key).map(|(k, ())| k))
+            .collect();
+        let was_cleared = self
+            .clear_requested
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         let snapshot: Vec<(String, ArtifactIndex)> = self
             .entries
             .iter()
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
-        self.write_legacy_rows(&snapshot)
+        let result = self.write_legacy_rows(&snapshot);
+        if result.is_err() {
+            for key in pending_keys {
+                self.pending.entry(key).or_insert(());
+            }
+            if was_cleared {
+                self.clear_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        result
     }
 
     fn write_legacy_rows(&self, snapshot: &[(String, ArtifactIndex)]) -> std::io::Result<()> {

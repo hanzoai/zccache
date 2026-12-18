@@ -15,7 +15,7 @@ use super::{
     HashSourceOutcome, HashVerifyInput, HashVerifyOutcome, NormalizedPath,
     OwnedCachedHitMaterializeRequest, ParsedRequestArguments, ParsedSingleRequest, Path,
     RequestCacheHitProbe, Response, RustRemapGate, StagedCompilePlan, StoreOutcomeRequest,
-    SystemIncludesOutcome, UserDepFlags, RUST_MISS_PROFILE_ENV,
+    SystemIncludesOutcome, UserDepFlags,
 };
 
 /// Handle a Compile request: parse args, check depgraph, run compiler or return cached.
@@ -53,7 +53,7 @@ pub(in crate::daemon::server::handle_compile) async fn handle_compile_request(
     .await
     {
         Ok(prepared) => prepared,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     // Share one journal clock across this request's file hashes.
@@ -97,7 +97,7 @@ pub(in crate::daemon::server::handle_compile) async fn handle_compile_request(
     .await
     {
         Ok(outcome) => outcome,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     state.sessions.touch(&sid);
@@ -129,7 +129,7 @@ pub(in crate::daemon::server::handle_compile) async fn handle_compile_request(
     .await
     {
         Ok(parsed) => parsed,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     wait_for_startup_depgraph_load(state, &sid).await;
@@ -341,7 +341,10 @@ pub(in crate::daemon::server::handle_compile) async fn handle_compile_request(
                 .collect()
         })
         .unwrap_or_default();
-    let rust_profile_enabled = is_rustc && std::env::var_os(RUST_MISS_PROFILE_ENV).is_some();
+    let rust_profile_enabled = is_rustc
+        && zccache_core::config::EnvKey::ZccacheProfileRustMiss
+            .get_os()
+            .is_some();
     let rust_profile_mode = rustc_args_opt
         .as_ref()
         .map(|rustc_args| {

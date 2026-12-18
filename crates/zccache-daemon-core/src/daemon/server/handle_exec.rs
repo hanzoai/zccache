@@ -190,10 +190,6 @@ const EXEC_KEY_DOMAIN: &[u8] = b"zccache-exec-key-v2";
 /// in `protocol::mod`).
 const EXEC_STREAM_CAP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Env override (milliseconds) for the [`acquire_in_flight`] coalesce wait
-/// budget. See [`in_flight_wait_budget`].
-const EXEC_COALESCE_WAIT_ENV: &str = "ZCCACHE_EXEC_COALESCE_WAIT_MS";
-
 /// Default coalesce wait budget (ms). Generous because exec tools can
 /// legitimately run a while; a wedged owner still can't hang waiters past this
 /// (issue #971 mode 3 — they fall back to running their own copy).
@@ -621,17 +617,14 @@ async fn spawn_tool(
     cwd: &Path,
     env: &[(String, String)],
 ) -> std::io::Result<std::process::Output> {
-    let mut builder = kernal_api::SpawnSpec::new(tool)
+    let builder = kernal_api::SpawnSpec::new(tool)
         .args(args.iter().cloned())
-        .current_dir(cwd)
-        .clear_env(true);
+        .current_dir(cwd);
     // Clear env and apply only the declared subset so the run is reproducible
     // across hosts that may have unrelated env differences. PATH is
     // intentionally NOT auto-injected — callers that need it must declare
     // `--input-env PATH` so it participates in the key.
-    for (k, v) in env {
-        builder = builder.env(k, v);
-    }
+    let builder = zccache_core::config::DeclaredInputs(env).apply(builder);
     // Route through the async priority helper so the tool wait flows through
     // the orphan-pipe watchdog (issue #962): a tool that leaves a pipe-holding
     // grandchild can no longer wedge the exec owner forever — which in turn

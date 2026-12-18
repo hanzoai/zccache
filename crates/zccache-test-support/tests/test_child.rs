@@ -17,12 +17,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use zccache_core::config::CommandEnvExt as _;
 use zccache_core::wait::child_for;
 use zccache_test_support::test_child::{Readiness, TestChild};
 
-const ROLE_ENV: &str = "ZCCACHE_TEST_CHILD_ROLE";
-const PID_FILE_ENV: &str = "ZCCACHE_TEST_CHILD_PID_FILE";
-const PLANT_DIR_ENV: &str = "ZCCACHE_TEST_PLANT_DIR";
+const PID_FILE_ENV: zccache_core::config::EnvKey =
+    zccache_core::config::EnvKey::ZccacheTestChildPidFile;
 /// Well beyond the Linux 64 KiB, macOS and Windows default pipe buffers.
 const FLOOD_BYTES: usize = 2 * 1024 * 1024;
 const BOUND: Duration = Duration::from_secs(60);
@@ -37,7 +37,7 @@ fn role_command(role: &str) -> Command {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(ROLE_ENV, role);
+        .env_key(zccache_core::config::EnvKey::ZccacheTestChildRole, role);
     command
 }
 
@@ -52,7 +52,7 @@ fn flood(mut sink: impl Write, byte: u8) {
 /// Not a test of its own: the entry point of every re-executed child.
 #[test]
 fn child_role_entry() {
-    let Ok(role) = std::env::var(ROLE_ENV) else {
+    let Ok(role) = zccache_core::config::EnvKey::ZccacheTestChildRole.var() else {
         return;
     };
     match role.as_str() {
@@ -68,7 +68,7 @@ fn child_role_entry() {
         "spawn-descendant-then-exit" | "spawn-descendant-then-hang" => {
             // The descendant stays in this group and inherits both pipes.
             let descendant = role_command("hang").spawn().unwrap();
-            let pid_file = std::env::var_os(PID_FILE_ENV).unwrap();
+            let pid_file = PID_FILE_ENV.get_os().unwrap();
             std::fs::write(pid_file, descendant.id().to_string()).unwrap();
             if role == "spawn-descendant-then-hang" {
                 std::thread::sleep(HANG);
@@ -115,7 +115,7 @@ fn pid_file_command(role: &str) -> (Command, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("descendant.pid");
     let mut command = role_command(role);
-    command.env(PID_FILE_ENV, &pid_file);
+    command.env_key(PID_FILE_ENV, &pid_file);
     (command, dir, pid_file)
 }
 
@@ -223,7 +223,9 @@ fn descendant_retained_pipes_do_not_outlive_collect() {
 }
 
 fn plant_dir() -> Option<PathBuf> {
-    std::env::var_os(PLANT_DIR_ENV).map(PathBuf::from)
+    zccache_core::config::EnvKey::ZccacheTestPlantDir
+        .get_os()
+        .map(PathBuf::from)
 }
 
 /// Hangs on purpose: nextest must terminate it by name, keep this diagnostic,

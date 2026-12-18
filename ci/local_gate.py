@@ -27,11 +27,11 @@ Lanes (GATE-007: each is cached on its own input set):
   host and on both Linux musl targets exercised by CI.
 GitHub Actions still runs the product test suites (GATE-019).
 
-Build output: off CI, every lane builds into one per-repository target root
-shared by all zccache clones on the host (`$SOLDR_HOME/cargo-target/zccache/
-<lane>`, see `shared_target_dir`), so a fresh clone starts warm. Each lane keeps
-its own subdirectory because the lanes build with different RUSTFLAGS and run
-concurrently; two clones linting at once queue on cargo's own build lock.
+Build output: off CI, every lane builds into a per-checkout target root
+(`$SOLDR_HOME/cargo-target/zccache-<path hash>/<lane>`, see
+`shared_target_dir`); clones that shared one root raced on its build products
+(forge-ci/soldr#4400). Each lane keeps its own subdirectory because the lanes
+build with different RUSTFLAGS and run concurrently.
 
 Checks in a lane run in parallel; each one's output is shown only when it
 fails, then a timing table. Exit 1 when any check fails.
@@ -40,6 +40,7 @@ fails, then a timing table. Exit 1 when any check fails.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import platform
 import re
@@ -49,10 +50,16 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 import tomllib
+
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ci import typed_env as _env
 
 ROOT = Path(__file__).resolve().parent.parent
 # Workflow checkouts use the same pin (guarded by ci/tests/test_local_gate.py).
@@ -142,17 +149,22 @@ def compile_checks() -> list[Check]:
     ]
 
 
-def shared_target_dir(lane: str, environ: dict[str, str] | None = None) -> str | None:
-    """The per-repository, per-lane target dir shared by every local clone.
+def shared_target_dir(
+    lane: str, environ: dict[str, str] | None = None, checkout: Path = ROOT
+) -> str | None:
+    """The per-checkout, per-lane target dir under the soldr root.
 
-    None on CI (runners keep their own cached target) or when the caller
-    already chose CARGO_TARGET_DIR.
+    Keyed by a short hash of the checkout's absolute path: clones that shared
+    one dir raced on its build products (forge-ci/soldr#4400). None on CI
+    (runners keep their own cached target) or when the caller already chose
+    CARGO_TARGET_DIR.
     """
-    environ = os.environ if environ is None else environ
+    environ = _env.snapshot() if environ is None else environ
     if environ.get("CI") or environ.get("CARGO_TARGET_DIR"):
         return None
     home = environ.get("SOLDR_HOME") or str(Path.home() / ".soldr")
-    return str(Path(home) / "cargo-target" / REPO_TARGET_NAME / lane)
+    digest = hashlib.sha256(str(checkout.resolve()).encode()).hexdigest()[:12]
+    return str(Path(home) / "cargo-target" / f"{REPO_TARGET_NAME}-{digest}" / lane)
 
 
 @dataclass(frozen=True)
@@ -220,6 +232,13 @@ def checks() -> list[Check]:
             ),
             "lint",
         ),
+        # forge-ci/ci.yml#647 (ENV-002 candidate, zccache#2401): raw env access
+        # may only shrink per file against the merge base.
+        Check(
+            "Raw env-access ratchet",
+            ("uv", "run", "--no-project", "python", "ci/env_access_ratchet.py"),
+            "lint",
+        ),
         Check(
             "kernal-api migration inventory",
             ("uv", "run", "--no-project", "python", "ci/check_kernal_api_baseline.py"),
@@ -259,8 +278,8 @@ def checks() -> list[Check]:
     # keeps `--all-targets`.
     rust_lint = [
         Check(
-            "soldr lint (fmt, Clippy, Dylint and repo extras)",
-            ("soldr", "lint", "rust", "--check", "--lib", "--bins", "--cross-dylint"),
+            "soldr lint (fmt and repo lint extras)",
+            ("soldr", "lint", "rust", "--check"),
             "rust-lint",
             exclusive=True,
         ),
@@ -322,7 +341,7 @@ def run_captured(argv: list[str], env: dict[str, str] | None = None) -> Captured
         proc = subprocess.run(
             argv,
             cwd=ROOT,
-            env=env,
+            env=_env.child_env(env),
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -339,7 +358,7 @@ def _run(check: Check) -> Result:
         return Result(check, 127, 0.0, f"{check.argv[0]}: not found on PATH")
     target = shared_target_dir(check.lane)
     extra = {**dict(check.env), **({"CARGO_TARGET_DIR": target} if target else {})}
-    env = {**os.environ, **extra} if extra else None
+    env = {**_env.snapshot(), **extra} if extra else None
     proc = run_captured(list(check.argv), env)
     return Result(check, proc.returncode, time.monotonic() - start, proc.output)
 

@@ -19,26 +19,32 @@ struct EnvGuard {
 impl EnvGuard {
     fn set(cache_dir: &Path) -> Self {
         let guard = Self {
-            cache_dir: std::env::var_os("ZCCACHE_CACHE_DIR"),
-            staged: std::env::var_os("ZCCACHE_STAGED_ARTIFACTS"),
+            cache_dir: zccache_core::config::EnvKey::ZccacheCacheDir.get_os(),
+            staged: zccache_core::config::EnvKey::ZccacheStagedArtifacts.get_os(),
         };
-        std::env::set_var("ZCCACHE_CACHE_DIR", cache_dir);
-        std::env::set_var("ZCCACHE_STAGED_ARTIFACTS", "all");
+        zccache_core::config::EnvKey::ZccacheCacheDir.set_var(cache_dir);
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts.set_var("all");
         guard
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        restore_env("ZCCACHE_CACHE_DIR", self.cache_dir.as_ref());
-        restore_env("ZCCACHE_STAGED_ARTIFACTS", self.staged.as_ref());
+        restore_env(
+            zccache_core::config::EnvKey::ZccacheCacheDir,
+            self.cache_dir.as_ref(),
+        );
+        restore_env(
+            zccache_core::config::EnvKey::ZccacheStagedArtifacts,
+            self.staged.as_ref(),
+        );
     }
 }
 
-fn restore_env(name: &str, value: Option<&std::ffi::OsString>) {
+fn restore_env(name: zccache_core::config::EnvKey, value: Option<&std::ffi::OsString>) {
     match value {
-        Some(value) => std::env::set_var(name, value),
-        None => std::env::remove_var(name),
+        Some(value) => name.set_var(value),
+        None => name.remove_var(),
     }
 }
 

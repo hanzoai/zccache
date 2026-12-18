@@ -36,6 +36,7 @@ use zccache::core::NormalizedPath;
 use zccache::daemon::DaemonServer;
 use zccache::protocol::{Request, Response};
 use zccache::test_support::TestProject;
+use zccache_core::config::CommandEnvExt as _;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -46,8 +47,8 @@ fn find_cli_binary() -> NormalizedPath {
     BUILD_DEBUG_CLI.call_once(|| {
         let status = std::process::Command::new("cargo")
             .args(["build", "-p", "zccache-cli"])
-            .env_remove("RUSTC_WRAPPER")
-            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove_key(zccache_core::config::EnvKey::RustcWrapper)
+            .env_remove_key(zccache_core::config::EnvKey::RustcWorkspaceWrapper)
             .status()
             .expect("failed to run cargo build");
         assert!(status.success(), "cargo build -p zccache-cli failed");
@@ -129,8 +130,8 @@ fn build_all_cli(
 
         let output = std::process::Command::new(cli)
             .args(&args)
-            .env("ZCCACHE_ENDPOINT", endpoint)
-            .env_remove("ZCCACHE_SESSION_ID")
+            .env_key(zccache_core::config::EnvKey::ZccacheEndpoint, endpoint)
+            .env_remove_key(zccache_core::config::EnvKey::ZccacheSessionId)
             .current_dir(&cwd)
             .output()
             .unwrap();
@@ -436,9 +437,19 @@ async fn ninja_persistent_artifacts_survive_restart() {
     let index_path = zccache::core::config::index_path_from_cache_dir(
         &zccache::core::config::default_cache_dir(),
     );
+    let entries_dir = index_path.with_extension("entries");
+    let entries_size: u64 = std::fs::read_dir(&entries_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum();
     let index_size = std::fs::metadata(&index_path)
         .map(|metadata| metadata.len())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + entries_size;
     let persisted_artifacts = zccache::artifact::ArtifactStore::open(&index_path)
         .map(|store| store.len())
         .unwrap_or(0);
@@ -446,7 +457,10 @@ async fn ninja_persistent_artifacts_survive_restart() {
         "Before restart: artifact index {} has {index_size} bytes and {persisted_artifacts} rows",
         index_path.display()
     );
-    assert!(index_size > 0, "graceful shutdown should persist index.bin");
+    assert!(
+        index_size > 0,
+        "graceful shutdown should persist index.bin or index.entries"
+    );
     assert!(
         persisted_artifacts > 0,
         "graceful shutdown should persist artifact index rows"

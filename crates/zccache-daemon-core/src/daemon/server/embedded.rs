@@ -19,12 +19,57 @@ fn next_inner_compile_id() -> String {
     format!("z{n:08x}")
 }
 
-/// Non-shutdown flushes may report an incomplete publication barrier instead
-/// of waiting forever for a stuck publisher. Graceful shutdown is different:
-/// it owns the process exit contract and therefore waits for every mutating
-/// worker to become quiescent before the final index checkpoint.
 const EMBEDDED_PUBLICATION_BARRIER_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
+const EMBEDDED_FLUSH_MAINTENANCE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const DEFAULT_EMBEDDED_SHUTDOWN_DRAIN_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+fn parse_shutdown_drain_deadline(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(DEFAULT_EMBEDDED_SHUTDOWN_DRAIN_DEADLINE)
+}
+
+fn embedded_shutdown_drain_deadline() -> std::time::Duration {
+    parse_shutdown_drain_deadline(
+        zccache_core::config::EnvKey::ZccacheEmbeddedShutdownDeadlineSecs
+            .var()
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn record_bounded_wait_timeout(
+    cache_dir: &Path,
+    step: &str,
+    mode: &str,
+    budget: std::time::Duration,
+    elapsed_ns: u128,
+) {
+    let budget_ns = budget.as_nanos() as u64;
+    let elapsed_ns = elapsed_ns as u64;
+    tracing::warn!(
+        event = "embedded_flush_bounded_wait_timeout",
+        step,
+        mode,
+        budget_ns,
+        elapsed_ns,
+        "embedded flush/shutdown bounded wait expired"
+    );
+    crate::core::lifecycle::write_event_in_cache_root(
+        cache_dir,
+        crate::core::lifecycle::EVENT_EMBEDDED_FLUSH_STEP_TIMEOUT,
+        serde_json::json!({
+            "step": step,
+            "mode": mode,
+            "budget_ns": budget_ns,
+            "elapsed_ns": elapsed_ns,
+        }),
+    );
+}
 
 /// Place blocking embedded work on the host-selected runtime when one exists.
 ///
@@ -134,6 +179,7 @@ impl EmbeddedDaemon {
             depgraph_maintenance_handle: AsyncState::new(None),
             depgraph_load_handle: AsyncState::new(None),
             maintenance_tasks: Vec::new(),
+            shutdown_drain_deadline: embedded_shutdown_drain_deadline(),
         };
         daemon
             .start_background_tasks(runtime_handle, automatic_maintenance)
@@ -154,7 +200,8 @@ impl EmbeddedDaemon {
                 .cache_root_lock
                 .lease_for(STATE_TIMEOUT)
                 .expect("index writer startup requires an owned cache root");
-            let task = run_index_writer(rx, store, shutdown, root);
+            let kv_state = Some(Arc::downgrade(&self.state));
+            let task = run_index_writer_with_shared(rx, store, shutdown, root, None, kv_state);
             // zccache#922: when the embedded host supplied a canonical handle,
             // route the persistent index-writer spawn through it. Otherwise
             // fall back to the ambient runtime (the calling runtime is the
@@ -178,7 +225,10 @@ impl EmbeddedDaemon {
                     if let Err(error) = state.staging.cleanup_abandoned() {
                         tracing::debug!(%error, "abandoned private staging cleanup skipped");
                     }
-                    if let Err(e) = state.artifact_store.load_from_disk() {
+                    let kv = state.kv_store_if_open();
+                    if let Err(e) =
+                        kv_checkpoint::load_artifact_store(kv.as_deref(), &state.artifact_store)
+                    {
                         tracing::warn!(
                             "embedded artifact index load failed, continuing empty: {e}"
                         );
@@ -439,47 +489,85 @@ impl EmbeddedDaemon {
     }
 
     pub(crate) async fn flush(&self) -> EmbeddedFlushReport {
-        let _maintenance_guard = self
+        let maint_started = std::time::Instant::now();
+        let _maintenance_guard = match self
             .state
             .disk_maintenance
-            .acquire_for(OPERATION_TIMEOUT)
-            .await;
-        let report = flush_embedded_state(
+            .try_acquire_for(EMBEDDED_FLUSH_MAINTENANCE_TIMEOUT)
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                record_bounded_wait_timeout(
+                    self.state.cache_dir.as_path(),
+                    "disk_maintenance_acquire",
+                    "flush",
+                    EMBEDDED_FLUSH_MAINTENANCE_TIMEOUT,
+                    maint_started.elapsed().as_nanos(),
+                );
+                None
+            }
+        };
+        flush_embedded_state(
             &self.state,
             self.runtime_handle.as_ref(),
             &self.index_writer_handle,
             false,
+            EMBEDDED_PUBLICATION_BARRIER_TIMEOUT,
         )
-        .await;
-        report
+        .await
     }
 
     pub(crate) async fn shutdown(&self) -> EmbeddedFlushReport {
         self.state.shutdown_requested.store(true, Ordering::Release);
         let maintenance_step = self.stop_maintenance_task().await;
-        // A host-requested pass can run independently of the background
-        // handle. Wait for it before the final index flush; new passes reject
-        // the latched shutdown flag after acquiring this mutex.
-        let _maintenance_guard = self
+        let drain_deadline = self.shutdown_drain_deadline;
+        let drain_started = std::time::Instant::now();
+        let maint_started = std::time::Instant::now();
+        let maintenance_guard = self
             .state
             .disk_maintenance
-            .acquire_for(OPERATION_TIMEOUT)
-            .await;
+            .try_acquire_for(drain_deadline)
+            .await
+            .ok();
+        let maintenance_acquire_step = if maintenance_guard.is_none() {
+            let elapsed_ns = maint_started.elapsed().as_nanos();
+            record_bounded_wait_timeout(
+                self.state.cache_dir.as_path(),
+                "disk_maintenance_acquire",
+                "shutdown",
+                drain_deadline,
+                elapsed_ns,
+            );
+            Some(EmbeddedFlushStepReport {
+                step: "disk_maintenance_acquire".to_owned(),
+                outcome: FlushStepOutcome::TimedOut,
+                elapsed_ns,
+            })
+        } else {
+            None
+        };
+        let remaining_drain = drain_deadline
+            .saturating_sub(drain_started.elapsed())
+            .max(std::time::Duration::from_millis(1));
         let mut report = flush_embedded_state(
             &self.state,
             self.runtime_handle.as_ref(),
             &self.index_writer_handle,
             true,
+            remaining_drain,
         )
         .await;
+        drop(maintenance_guard);
+        if let Some(step) = maintenance_acquire_step {
+            report.steps.insert(0, step);
+        }
         report.steps.insert(0, maintenance_step);
         let _ = std::fs::remove_dir_all(&self.state.depfile_tmpdir);
-        // #1162: the final flush is done, so this service has stopped writing
-        // and the root is free for the next writer. Only on `shutdown` — a
-        // plain `flush` keeps serving and must keep its claim.
         if report.steps.iter().any(|step| {
             step.step == "durability_flush" && matches!(step.outcome, FlushStepOutcome::Completed)
         }) {
+            self.state.release_kv_store();
             self.state.cache_root_lock.release();
         }
         report
@@ -675,35 +763,58 @@ fn drop_time_checkpoint(state: &SharedState) {
     // and merges it in the background (#784 phase 2d), and the moment that
     // treatment reaches the embedded path an ungated flush here would silently
     // destroy the accumulated index. Cheap gate, unbounded downside.
-    if state.artifact_store_loaded.load(Ordering::Acquire) && state.artifact_store.flush().is_ok() {
-        persisted.push("index");
-    }
-
-    if state.dep_graph_load_complete.load(Ordering::Acquire) {
-        let depgraph_path = depgraph_file_path_for_cache_dir(&state.cache_dir);
-        if let Some(parent) = depgraph_path.parent() {
-            std::fs::create_dir_all(parent).ok();
+    let has_dirty_state = (state.artifact_store_loaded.load(Ordering::Acquire)
+        && !state.artifact_store.is_empty())
+        || (state.dep_graph_load_complete.load(Ordering::Acquire)
+            && state.with_depgraph_snapshot(|dg| dg.stats().context_count > 0))
+        || (state.metadata_cache_loaded.load(Ordering::Acquire)
+            && !state.cache_system.metadata().is_empty());
+    let kv = if has_dirty_state {
+        state.kv_store()
+    } else {
+        state.kv_store_if_open()
+    };
+    if has_dirty_state || kv.is_some() {
+        if state.artifact_store_loaded.load(Ordering::Acquire)
+            && kv_checkpoint::sync_artifact_store(kv.as_deref(), &state.artifact_store).is_ok()
+        {
+            persisted.push("index");
         }
-        // zccache#1661: a failed save is logged and the drop carries on to the
-        // metadata snapshot; it must never abort the rest of the recovery.
-        match state.with_depgraph_snapshot(|dg| crate::depgraph::save_to_file(dg, &depgraph_path)) {
-            Ok(()) => persisted.push("depgraph"),
-            Err(error) => tracing::warn!(
-                path = %depgraph_path.display(),
-                "embedded drop: depgraph save failed, continuing: {error}"
-            ),
-        }
-    }
 
-    if state.metadata_cache_loaded.load(Ordering::Acquire)
-        && state
-            .cache_system
-            .metadata()
-            .save_to_disk(state.metadata_path.as_path())
+        if state.dep_graph_load_complete.load(Ordering::Acquire) {
+            let depgraph_path = depgraph_file_path_for_cache_dir(&state.cache_dir);
+            if kv.is_none() {
+                if let Some(parent) = depgraph_path.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+            }
+            // zccache#1661: a failed save is logged and the drop carries on to the
+            // metadata snapshot; it must never abort the rest of the recovery.
+            match state.with_depgraph_snapshot(|dg| {
+                kv_checkpoint::save_depgraph(kv.as_deref(), dg, &depgraph_path, 0)
+            }) {
+                Ok(()) => persisted.push("depgraph"),
+                Err(error) => tracing::warn!(
+                    path = %depgraph_path.display(),
+                    "embedded drop: depgraph save failed, continuing: {error}"
+                ),
+            }
+        }
+
+        if state.metadata_cache_loaded.load(Ordering::Acquire)
+            && kv_checkpoint::save_metadata(
+                kv.as_deref(),
+                state.cache_system.metadata(),
+                state.metadata_path.as_path(),
+            )
             .is_ok()
-    {
-        persisted.push("metadata");
+        {
+            persisted.push("metadata");
+        }
+        let _ = kv_checkpoint::checkpoint_idle(kv.as_deref(), 0);
     }
+    drop(kv);
+    state.release_kv_store();
     if let Err(error) = state.record_checkpoint_files().and_then(|()| {
         state
             .checkpoint_flush
@@ -746,13 +857,17 @@ async fn flush_embedded_state(
     runtime_handle: Option<&kernal_api::async_engine::RuntimeHandle>,
     index_writer_handle: &AsyncState<Option<kernal_api::async_engine::Task<()>>>,
     shutdown_writer: bool,
+    drain_budget: std::time::Duration,
 ) -> EmbeddedFlushReport {
+    let drain_started = std::time::Instant::now();
     let started = std::time::Instant::now();
-    let pending_writes_drained = pending_writes::await_all(
-        &state.pending_cache_writes,
-        std::time::Duration::from_secs(30),
-    )
-    .await;
+    let pending_timeout = if shutdown_writer {
+        drain_budget
+    } else {
+        std::time::Duration::from_secs(30)
+    };
+    let pending_writes_drained =
+        pending_writes::await_all(&state.pending_cache_writes, pending_timeout).await;
     let mut steps = Vec::with_capacity(10);
     steps.push(drain_step(
         "pending_writes",
@@ -761,29 +876,27 @@ async fn flush_embedded_state(
     ));
 
     let started = std::time::Instant::now();
-    // Detached publishers acquire an owned read guard before their handler
-    // returns. Taking the write guard here waits for every such handoff before
-    // the index writer is flushed or stopped, so no row can arrive afterward.
-    // A regular flush may fail closed after its deadline; graceful shutdown
-    // must wait because returning would allow a publisher to mutate the cache
-    // after the final checkpoint.
-    let publication_guard = if shutdown_writer {
-        Some(
-            state
-                .artifact_publication
-                .drain_for(crate::core::sync::OPERATION_TIMEOUT)
-                .await,
-        )
+    let publication_timeout = if shutdown_writer {
+        drain_budget
+            .saturating_sub(drain_started.elapsed())
+            .max(std::time::Duration::from_millis(1))
     } else {
-        kernal_api::async_engine::timeout(
-            EMBEDDED_PUBLICATION_BARRIER_TIMEOUT,
-            state
-                .artifact_publication
-                .drain_for(crate::core::sync::OPERATION_TIMEOUT),
-        )
-        .await
-        .ok()
+        drain_budget
     };
+    let publication_guard = state
+        .artifact_publication
+        .try_drain_for(publication_timeout)
+        .await
+        .ok();
+    if publication_guard.is_none() {
+        record_bounded_wait_timeout(
+            state.cache_dir.as_path(),
+            "publication_barrier",
+            if shutdown_writer { "shutdown" } else { "flush" },
+            publication_timeout,
+            started.elapsed().as_nanos(),
+        );
+    }
     steps.push(drain_step(
         "publication_barrier",
         publication_guard.is_some(),
@@ -832,29 +945,54 @@ async fn flush_embedded_state(
         }
     }
 
+    let mut any_persisted = false;
+
     let artifact_entries = state.artifact_store.len() as u64;
+    let artifact_dirty =
+        state.artifact_store.is_dirty() || state.artifact_store.has_pending_entries();
+    if artifact_dirty {
+        any_persisted = true;
+    }
+    let artifact_state = Arc::clone(state);
     steps.push(
-        flush_step("artifact_store", async {
-            Arc::clone(&state.artifact_store)
-                .flush_async()
+        flush_step("artifact_store", async move {
+            if !artifact_dirty {
+                return Ok(());
+            }
+            if artifact_state.artifact_store.is_empty()
+                && artifact_state.kv_store_if_open().is_none()
+            {
+                Ok(())
+            } else if artifact_state.kv_store().is_some() {
+                launch_embedded_blocking(runtime_handle, move || {
+                    kv_checkpoint::save_embedded_artifact_store(&artifact_state)
+                })
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| format!("artifact store kv sync failed: {error}"))?
+            } else {
+                Arc::clone(&artifact_state.artifact_store)
+                    .flush_async()
+                    .await
+                    .map_err(|error| error.to_string())
+            }
         })
         .await,
     );
 
     let metadata_entries = state.cache_system.metadata().len() as u64;
     if state.metadata_cache_loaded.load(Ordering::Acquire) {
+        let metadata_dirty = state.cache_system.metadata().take_dirty();
+        if metadata_dirty {
+            any_persisted = true;
+        }
         let metadata_state = Arc::clone(state);
-        let metadata_path = state.metadata_path.clone();
         steps.push(
             flush_step("metadata", async move {
+                if !metadata_dirty {
+                    return Ok(());
+                }
                 launch_embedded_blocking(runtime_handle, move || {
-                    metadata_state
-                        .cache_system
-                        .metadata()
-                        .save_to_disk(metadata_path.as_path())
-                        .map_err(|error| error.to_string())
+                    kv_checkpoint::save_embedded_metadata(&metadata_state)
                 })
                 .await
                 .map_err(|error| format!("metadata save task failed: {error}"))?
@@ -864,15 +1002,18 @@ async fn flush_embedded_state(
     }
 
     if state.compiler_hash_cache_loaded.load(Ordering::Acquire) {
+        let compiler_dirty = state.compiler_hash_cache.take_dirty();
+        if compiler_dirty {
+            any_persisted = true;
+        }
         let compiler_state = Arc::clone(state);
-        let compiler_hash_cache_path = state.compiler_hash_cache_path.clone();
         steps.push(
             flush_step("compiler_hash", async move {
+                if !compiler_dirty {
+                    return Ok(());
+                }
                 launch_embedded_blocking(runtime_handle, move || {
-                    compiler_state
-                        .compiler_hash_cache
-                        .save_to_disk(compiler_hash_cache_path.as_path())
-                        .map_err(|error| error.to_string())
+                    kv_checkpoint::save_embedded_compiler_hashes(&compiler_state)
                 })
                 .await
                 .map_err(|error| format!("compiler hash save task failed: {error}"))?
@@ -884,15 +1025,21 @@ async fn flush_embedded_state(
     if state.system_includes_loaded.load(Ordering::Acquire) {
         let includes = state
             .system_includes
-            .with_for(STATE_TIMEOUT, |includes| includes.clone())
+            .with_for(STATE_TIMEOUT, |includes| {
+                includes.take_dirty().then(|| includes.clone())
+            })
             .await;
-        let system_includes_cache_path = state.system_includes_cache_path.clone();
+        if includes.is_some() {
+            any_persisted = true;
+        }
+        let includes_state = Arc::clone(state);
         steps.push(
             flush_step("system_includes", async move {
+                let Some(includes) = includes else {
+                    return Ok(());
+                };
                 launch_embedded_blocking(runtime_handle, move || {
-                    includes
-                        .save_to_disk(system_includes_cache_path.as_path())
-                        .map_err(|error| error.to_string())
+                    kv_checkpoint::save_embedded_system_includes(&includes_state, &includes)
                 })
                 .await
                 .map_err(|error| format!("system includes save task failed: {error}"))?
@@ -906,6 +1053,8 @@ async fn flush_embedded_state(
     // budget can keep their latest state even when the graph is still loading.
     let depgraph_path = embedded_depgraph_file_path(state);
     let depgraph_state = Arc::clone(state);
+    let depgraph_persisted = Arc::new(AtomicBool::new(false));
+    let depgraph_persisted_step = Arc::clone(&depgraph_persisted);
     steps.push(
         flush_step("depgraph", async move {
             if !super::embedded_bringup::await_depgraph_load(&depgraph_state).await {
@@ -914,25 +1063,38 @@ async fn flush_embedded_state(
                 );
                 return Ok(());
             }
-            run_depgraph_save_with(Arc::clone(&depgraph_state), runtime_handle, move |dg| {
-                if let Some(parent) = depgraph_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                }
-                crate::depgraph::save_to_file(dg, depgraph_path.as_path())
-                    .map_err(|error| error.to_string())?;
-                depgraph_state
-                    .dep_graph_persisted
-                    .store(true, Ordering::Release);
-                Ok::<(), String>(())
+            let dg = depgraph_state.dep_graph.load_full();
+            if !dg.take_dirty() && !dg.has_pending_contexts() {
+                return Ok(());
+            }
+            depgraph_persisted_step.store(true, Ordering::Release);
+            let save_state = Arc::clone(&depgraph_state);
+            run_depgraph_save_with(depgraph_state, runtime_handle, move |dg| {
+                kv_checkpoint::save_embedded_depgraph(&save_state, dg, depgraph_path.as_path())
             })
             .await
             .map_err(|error| format!("depgraph save task failed: {error}"))?
         })
         .await,
     );
+    if depgraph_persisted.load(Ordering::Acquire) {
+        any_persisted = true;
+    }
+
+    if any_persisted {
+        if let Some(kv) = state.kv_store_if_open() {
+            let _ = launch_embedded_blocking(runtime_handle, move || {
+                kv_checkpoint::checkpoint_idle(Some(&kv), 0)
+            })
+            .await;
+        }
+    }
 
     steps.push(
         flush_step("durability_flush", async {
+            if !any_persisted {
+                return Ok(());
+            }
             state
                 .record_checkpoint_files()
                 .map_err(|error| error.to_string())?;

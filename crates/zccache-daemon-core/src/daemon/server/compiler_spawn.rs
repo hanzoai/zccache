@@ -18,6 +18,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use zccache_core::config::SpawnSpecEnvExt as _;
 
 use crate::compiler::response_file::TempResponseFile;
 use crate::compiler::CompilerFamily;
@@ -78,13 +79,10 @@ pub(in crate::daemon) fn rustup_probe_env(
 
 /// Apply rustup-selection environment variables to an internal rustc probe.
 pub(in crate::daemon) fn apply_rustup_probe_env(
-    mut spec: kernal_api::SpawnSpec,
+    spec: kernal_api::SpawnSpec,
     client_env: &[(String, String)],
 ) -> kernal_api::SpawnSpec {
-    for (key, value) in rustup_probe_env(client_env) {
-        spec = spec.env(key, value);
-    }
-    spec
+    super::client_env::overlay_probe_env(spec, rustup_probe_env(client_env))
 }
 
 /// Inspect compiled metadata only. Bootstrap never reaches user compilations.
@@ -97,7 +95,7 @@ pub(in crate::daemon) fn rustc_library_metadata_probe_spawn(
     apply_rustup_probe_env(
         compiler_identity_probe_spawn(compiler, "-Zls=root")
             .arg(library)
-            .env("RUSTC_BOOTSTRAP", "1")
+            .env_key(zccache_core::config::EnvKey::RustcBootstrap, "1")
             .current_dir(probe_cwd),
         client_env,
     )
@@ -156,18 +154,46 @@ impl InternalScanSpawn {
     }
 }
 
+/// Assemble the literal driver argv for an internal scan.
+///
+/// `driver_prefix` always stays outside any generated response file so native
+/// compiler launchers classify the literal driver action (such as `-E`) before
+/// Clang expands `@response` files.
+pub(in crate::daemon) fn scan_driver_args(
+    driver_prefix: &[&str],
+    args: &[String],
+    response_at_arg: Option<String>,
+) -> Vec<String> {
+    let mut driver: Vec<String> = driver_prefix.iter().map(|arg| (*arg).to_owned()).collect();
+    driver.extend(response_at_arg.map_or_else(|| args.to_vec(), |file| vec![file]));
+    driver
+}
+
 /// Spawn a zccache-internal compiler run. The suppression flag from
 /// [`scan_safe_args`] is applied before any response file is written, so it
 /// lands inside the response file when one is needed. Callers must treat
 /// every failure as "skip the optimization" and log it through
 /// [`log_internal_scan_failure`].
+pub(in crate::daemon) fn internal_scan_spawn(
+    compiler: &Path,
+    family: CompilerFamily,
+    scan_args: &[String],
+    cwd: Option<&Path>,
+    response_file_dir: Option<&Path>,
+) -> std::io::Result<InternalScanSpawn> {
+    internal_scan_spawn_with_prefix(compiler, family, &[], scan_args, cwd, response_file_dir)
+}
+
+/// Spawn a zccache-internal compiler run while keeping `driver_prefix` in the
+/// literal driver argv even when the remaining flags move into a response file.
 #[allow(
     clippy::disallowed_methods,
     reason = "#2027: the compiler spawn module owns SpawnSpec construction"
 )]
-pub(in crate::daemon) fn internal_scan_spawn(
+pub(in crate::daemon) fn internal_scan_spawn_with_prefix(
     compiler: &Path,
     family: CompilerFamily,
+    driver_prefix: &[&str],
     scan_args: &[String],
     cwd: Option<&Path>,
     response_file_dir: Option<&Path>,
@@ -183,10 +209,12 @@ pub(in crate::daemon) fn internal_scan_spawn(
     if let Some(cwd) = cwd {
         spec = spec.current_dir(cwd);
     }
-    spec = match &response_file {
-        Some(response_file) => spec.arg(response_file.at_arg()),
-        None => spec.args(&args),
-    };
+    let driver_args = scan_driver_args(
+        driver_prefix,
+        &args,
+        response_file.as_ref().map(|file| file.at_arg()),
+    );
+    spec = spec.args(driver_args);
     Ok(InternalScanSpawn {
         spec,
         response_file,

@@ -141,9 +141,9 @@ impl ArtifactStore {
         self.flush_incremental_locked()?;
         let journal = self.journal();
         let view = journal.read()?;
-        let rows = self.overlay_incremental(Vec::new())?;
-        journal.checkpoint(&encode_record(&rows)?, &view.covered)?;
-        self.write_legacy_rows(&rows)
+        let covered = view.covered.clone();
+        let rows = overlay_incremental_view(view, Vec::new())?;
+        journal.checkpoint(&encode_record(&rows)?, &covered)
     }
     pub(super) fn load_committed_entries(&self) -> std::io::Result<bool> {
         if !self.path.as_path().with_extension("entries").exists()
@@ -165,33 +165,40 @@ impl ArtifactStore {
         &self,
         rows: Vec<(String, ArtifactIndex)>,
     ) -> std::io::Result<Vec<(String, ArtifactIndex)>> {
-        let view = self.journal().read()?;
-        let mut rows: BTreeMap<String, ArtifactIndex> = match view.checkpoint {
-            Some(bytes) => decode_checkpoint_rows(&bytes)?,
-            None => rows,
-        }
-        .into_iter()
-        .collect();
-        for bytes in view.records {
-            for (key, value) in decode_delta_rows(&bytes)? {
-                match value {
-                    Some(value) => {
-                        rows.insert(key, value);
-                    }
-                    None => {
-                        rows.remove(&key);
-                    }
+        overlay_incremental_view(self.journal().read()?, rows)
+    }
+}
+
+fn overlay_incremental_view(
+    view: crate::journal::JournalView,
+    rows: Vec<(String, ArtifactIndex)>,
+) -> std::io::Result<Vec<(String, ArtifactIndex)>> {
+    let mut rows: BTreeMap<String, ArtifactIndex> = match view.checkpoint {
+        Some(bytes) => decode_checkpoint_rows(&bytes)?,
+        None => rows,
+    }
+    .into_iter()
+    .collect();
+    for bytes in view.records {
+        for (key, value) in decode_delta_rows(&bytes)? {
+            match value {
+                Some(value) => {
+                    rows.insert(key, value);
+                }
+                None => {
+                    rows.remove(&key);
                 }
             }
         }
-        Ok(rows.into_iter().collect())
     }
+    Ok(rows.into_iter().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ArtifactIndex;
+    use zccache_core::config::CommandEnvExt as _;
 
     fn meta() -> ArtifactIndex {
         ArtifactIndex::new(vec!["result.o".into()], vec![4], vec![], vec![], 0)
@@ -302,7 +309,7 @@ mod tests {
 
     #[test]
     fn incremental_writer_child() {
-        let Ok(encoded) = std::env::var("ZCCACHE_TEST_ENTRY_WRITER") else {
+        let Ok(encoded) = zccache_core::config::EnvKey::ZccacheTestEntryWriter.var() else {
             return;
         };
         let (path, prefix): (std::path::PathBuf, String) = serde_json::from_str(&encoded).unwrap();
@@ -327,8 +334,8 @@ mod tests {
                         "--exact",
                         "store::incremental::tests::incremental_writer_child",
                     ])
-                    .env(
-                        "ZCCACHE_TEST_ENTRY_WRITER",
+                    .env_key(
+                        zccache_core::config::EnvKey::ZccacheTestEntryWriter,
                         serde_json::to_string(&(&path, prefix)).unwrap(),
                     );
                 TestChild::spawn(command).unwrap()
@@ -450,5 +457,35 @@ mod tests {
             reopened.get("recent").unwrap().output_names,
             meta.output_names
         );
+    }
+
+    #[test]
+    fn checkpoint_incremental_reads_journal_once_and_skips_legacy_index_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.bin");
+        let store = ArtifactStore::open_empty(&path);
+        store.insert("k1", &meta());
+        store.insert("k2", &meta());
+        store.flush_incremental().unwrap();
+        assert!(!path.exists());
+
+        store.insert("k3", &meta());
+        let reads_before = store.journal_state.read_count();
+        store.flush().unwrap();
+        let reads_delta = store.journal_state.read_count() - reads_before;
+        assert_eq!(
+            reads_delta, 1,
+            "checkpoint_incremental_locked must read the journal once, not twice"
+        );
+        assert!(
+            !path.exists(),
+            "incremental checkpoint must not rewrite legacy index.bin"
+        );
+
+        let reopened = ArtifactStore::open(&path).unwrap();
+        assert_eq!(reopened.len(), 3);
+        for key in ["k1", "k2", "k3"] {
+            assert!(reopened.get(key).is_some(), "missing {key} after reopen");
+        }
     }
 }

@@ -28,6 +28,7 @@ pub(in crate::daemon::server) use clear_detach::detach_clear_artifact_paths_for;
 pub(in crate::daemon::server) use maintenance::read_generation_pointer_for as read_staged_generation_pointer_for;
 pub(in crate::daemon::server) use pointer_path as staged_generation_pointer_path;
 mod publish;
+mod shared_reflinks;
 mod trash;
 #[cfg(test)]
 pub(in crate::daemon::server) use maintenance::clear_staged_artifacts;
@@ -40,7 +41,7 @@ pub(crate) use maintenance::{
     detach_orphaned_staged_paths_for, detach_staged_artifact_keys_if_unchanged,
     scan_staged_disk_artifacts, DetachedStagedEviction, StagedDiskArtifact,
 };
-use publish::persist_staged_generation;
+use publish::persist_configured_staged_generation;
 pub(crate) use trash::{sweep_staged_trash_for, DetachedStagedTrash};
 mod materialize;
 #[cfg(test)]
@@ -83,8 +84,6 @@ mod hook;
 pub(in crate::daemon::server) use hook::{
     pause as staged_hook_pause, StagedHookGuard, StagedHookPoint,
 };
-
-pub(in crate::daemon::server) const STAGED_ARTIFACTS_ENV: &str = "ZCCACHE_STAGED_ARTIFACTS";
 
 // The staged root and store-lock names are owned by `zccache-artifact` and
 // imported rather than redeclared: `zccache warm` runs in the CLI process and
@@ -202,13 +201,24 @@ struct StagedOutput {
 }
 
 pub(in crate::daemon::server) fn staged_artifacts_enabled() -> bool {
-    staged_artifacts_enabled_for(std::env::var(STAGED_ARTIFACTS_ENV).ok().as_deref())
+    staged_artifacts_enabled_for(
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts
+            .var()
+            .ok()
+            .as_deref(),
+    )
 }
 
 pub(in crate::daemon::server) fn staged_lane_enabled(
     family: crate::compiler::CompilerFamily,
 ) -> bool {
-    staged_lane_enabled_for(std::env::var(STAGED_ARTIFACTS_ENV).ok().as_deref(), family)
+    staged_lane_enabled_for(
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts
+            .var()
+            .ok()
+            .as_deref(),
+        family,
+    )
 }
 
 fn staged_artifacts_enabled_for(value: Option<&str>) -> bool {
@@ -238,11 +248,21 @@ fn staged_lane_enabled_for(value: Option<&str>, family: crate::compiler::Compile
 }
 
 pub(in crate::daemon::server) fn staged_link_lane_enabled() -> bool {
-    staged_link_lane_enabled_for(std::env::var(STAGED_ARTIFACTS_ENV).ok().as_deref())
+    staged_link_lane_enabled_for(
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts
+            .var()
+            .ok()
+            .as_deref(),
+    )
 }
 
 pub(in crate::daemon::server) fn staged_archive_lane_enabled() -> bool {
-    staged_archive_lane_enabled_for(std::env::var(STAGED_ARTIFACTS_ENV).ok().as_deref())
+    staged_archive_lane_enabled_for(
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts
+            .var()
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn staged_archive_lane_enabled_for(value: Option<&str>) -> bool {
@@ -265,7 +285,12 @@ fn staged_link_lane_enabled_for(value: Option<&str>) -> bool {
 }
 
 pub(in crate::daemon::server) fn staged_exec_lane_enabled() -> bool {
-    staged_exec_lane_enabled_for(std::env::var(STAGED_ARTIFACTS_ENV).ok().as_deref())
+    staged_exec_lane_enabled_for(
+        zccache_core::config::EnvKey::ZccacheStagedArtifacts
+            .var()
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn staged_exec_lane_enabled_for(value: Option<&str>) -> bool {
@@ -502,7 +527,7 @@ pub(in crate::daemon::server) fn persist_staged_artifact_paths_with_mode(
         .iter()
         .map(|source| StagedSource::Path(source.as_path()))
         .collect();
-    persist_staged_generation(artifact_dir, key_hex, &sources, mode)
+    persist_configured_staged_generation(artifact_dir, key_hex, &sources, mode)
 }
 
 pub(in crate::daemon::server) fn persist_staged_artifact_payloads(
@@ -524,7 +549,7 @@ pub(in crate::daemon::server) fn persist_staged_artifact_payloads(
         .iter()
         .map(|payload| StagedSource::Bytes(payload.as_slice()))
         .collect();
-    persist_staged_generation(artifact_dir, key_hex, &sources, MaterializationMode::Auto)
+    persist_configured_staged_generation(artifact_dir, key_hex, &sources, MaterializationMode::Auto)
 }
 
 #[cfg(test)]

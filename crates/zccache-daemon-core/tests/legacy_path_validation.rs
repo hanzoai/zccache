@@ -17,10 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use zccache_core::config::EnvKey;
 
-use zccache_daemon_core::artifact::{
-    resolve_artifact_payloads, ResolvedArtifactPayload, LEGACY_PATH_VALIDATE_ENV,
-};
+use zccache_daemon_core::artifact::{resolve_artifact_payloads, ResolvedArtifactPayload};
 use zccache_daemon_core::audit::{audit_cache_root, AuditOptions, LogAuditContext};
 use zccache_daemon_core::core::NormalizedPath;
 use zccache_daemon_core::daemon::{DaemonServer, DiskMaintenanceProgress};
@@ -30,9 +29,10 @@ use zccache_daemon_core::protocol::{
     Response,
 };
 
-const STAGED_ENV: &str = "ZCCACHE_STAGED_ARTIFACTS";
-const PACK_ENV: &str = "ZCCACHE_PACK_ARTIFACTS";
-const CACHE_ENV: &str = "ZCCACHE_CACHE_DIR";
+const STAGED_ENV: EnvKey = EnvKey::ZccacheStagedArtifacts;
+const PACK_ENV: EnvKey = EnvKey::ZccachePackArtifacts;
+const CACHE_ENV: EnvKey = EnvKey::ZccacheCacheDir;
+const LEGACY_PATH_VALIDATE_ENV: EnvKey = EnvKey::ZccacheLegacyPathValidate;
 
 // Both ignored integration tests below temporarily set process-global cache
 // policy variables. Hold this for each fixture's entire lifetime so Cargo's
@@ -41,19 +41,16 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct EnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
-    values: Vec<(&'static str, Option<OsString>)>,
+    values: Vec<(EnvKey, Option<OsString>)>,
 }
 
 impl EnvGuard {
-    fn capture(names: &[&'static str]) -> Self {
+    fn capture(names: &[EnvKey]) -> Self {
         Self {
             _lock: ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            values: names
-                .iter()
-                .map(|name| (*name, std::env::var_os(name)))
-                .collect(),
+            values: names.iter().map(|name| (*name, name.get_os())).collect(),
         }
     }
 }
@@ -62,8 +59,8 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (name, value) in &self.values {
             match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
+                Some(value) => name.set_var(value),
+                None => name.remove_var(),
             }
         }
     }
@@ -276,7 +273,8 @@ fn collect_files(root: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn find_tool(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
+    zccache_core::config::EnvKey::Path
+        .get_os()
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|dir| dir.join(name))
@@ -610,7 +608,7 @@ async fn strict_layout_validation_aggregates_all_runtime_flows() {
     let temp = tempfile::tempdir().unwrap();
     let _env = EnvGuard::capture(&[STAGED_ENV, PACK_ENV, CACHE_ENV, LEGACY_PATH_VALIDATE_ENV]);
 
-    std::env::remove_var(LEGACY_PATH_VALIDATE_ENV);
+    zccache_core::config::EnvKey::ZccacheLegacyPathValidate.remove_var();
     exercise_compatibility_resolver(&temp.path().join("compatibility-cache"));
 
     let cache_root = temp.path().join("strict-cache");
@@ -618,10 +616,10 @@ async fn strict_layout_validation_aggregates_all_runtime_flows() {
     let work = temp.path().join("work");
     std::fs::create_dir_all(&artifact_dir).unwrap();
     std::fs::create_dir_all(&work).unwrap();
-    std::env::set_var(CACHE_ENV, &cache_root);
-    std::env::set_var(STAGED_ENV, "all");
-    std::env::remove_var(PACK_ENV);
-    std::env::set_var(LEGACY_PATH_VALIDATE_ENV, "1");
+    zccache_core::config::EnvKey::ZccacheCacheDir.set_var(&cache_root);
+    zccache_core::config::EnvKey::ZccacheStagedArtifacts.set_var("all");
+    zccache_core::config::EnvKey::ZccachePackArtifacts.remove_var();
+    zccache_core::config::EnvKey::ZccacheLegacyPathValidate.set_var("1");
     let validation = LegacyValidation::new(&cache_root);
 
     let migration_key = "3".repeat(64);
@@ -836,10 +834,10 @@ async fn legacy_multi_source_hits_warm_after_restart() {
     let cache_root = temp.path().join("legacy-multi-cache");
     let work = temp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    std::env::set_var(CACHE_ENV, &cache_root);
-    std::env::set_var(STAGED_ENV, "off");
-    std::env::remove_var(PACK_ENV);
-    std::env::remove_var(LEGACY_PATH_VALIDATE_ENV);
+    zccache_core::config::EnvKey::ZccacheCacheDir.set_var(&cache_root);
+    zccache_core::config::EnvKey::ZccacheStagedArtifacts.set_var("off");
+    zccache_core::config::EnvKey::ZccachePackArtifacts.remove_var();
+    zccache_core::config::EnvKey::ZccacheLegacyPathValidate.remove_var();
 
     let compile_count = temp.path().join("compile-count.txt");
     let compiler = write_counting_clang(temp.path(), &clang, &compile_count);

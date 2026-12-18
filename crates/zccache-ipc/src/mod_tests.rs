@@ -26,11 +26,11 @@ impl EnvGuard {
         let lock = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous_cache_dir = std::env::var_os(zccache_core::config::CACHE_DIR_ENV);
-        let previous_namespace = std::env::var_os(zccache_core::config::DAEMON_NAMESPACE_ENV);
-        let previous_running_process_disable = std::env::var_os(RUNNING_PROCESS_DISABLE_ENV);
-        std::env::set_var(zccache_core::config::CACHE_DIR_ENV, value);
-        std::env::remove_var(zccache_core::config::DAEMON_NAMESPACE_ENV);
+        let previous_cache_dir = zccache_core::config::EnvKey::ZccacheCacheDir.get_os();
+        let previous_namespace = zccache_core::config::EnvKey::ZccacheDaemonNamespace.get_os();
+        let previous_running_process_disable = EnvKey::RunningProcessDisable.get_os();
+        zccache_core::config::EnvKey::ZccacheCacheDir.set_var(value);
+        zccache_core::config::EnvKey::ZccacheDaemonNamespace.remove_var();
         Self {
             _lock: lock,
             previous_cache_dir,
@@ -43,11 +43,11 @@ impl EnvGuard {
         let lock = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous_cache_dir = std::env::var_os(zccache_core::config::CACHE_DIR_ENV);
-        let previous_namespace = std::env::var_os(zccache_core::config::DAEMON_NAMESPACE_ENV);
-        let previous_running_process_disable = std::env::var_os(RUNNING_PROCESS_DISABLE_ENV);
-        std::env::set_var(zccache_core::config::CACHE_DIR_ENV, value);
-        std::env::set_var(zccache_core::config::DAEMON_NAMESPACE_ENV, namespace);
+        let previous_cache_dir = zccache_core::config::EnvKey::ZccacheCacheDir.get_os();
+        let previous_namespace = zccache_core::config::EnvKey::ZccacheDaemonNamespace.get_os();
+        let previous_running_process_disable = EnvKey::RunningProcessDisable.get_os();
+        zccache_core::config::EnvKey::ZccacheCacheDir.set_var(value);
+        zccache_core::config::EnvKey::ZccacheDaemonNamespace.set_var(namespace);
         Self {
             _lock: lock,
             previous_cache_dir,
@@ -60,10 +60,10 @@ impl EnvGuard {
         let lock = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous_cache_dir = std::env::var_os(zccache_core::config::CACHE_DIR_ENV);
-        let previous_namespace = std::env::var_os(zccache_core::config::DAEMON_NAMESPACE_ENV);
-        let previous_running_process_disable = std::env::var_os(RUNNING_PROCESS_DISABLE_ENV);
-        std::env::remove_var(RUNNING_PROCESS_DISABLE_ENV);
+        let previous_cache_dir = zccache_core::config::EnvKey::ZccacheCacheDir.get_os();
+        let previous_namespace = zccache_core::config::EnvKey::ZccacheDaemonNamespace.get_os();
+        let previous_running_process_disable = EnvKey::RunningProcessDisable.get_os();
+        EnvKey::RunningProcessDisable.remove_var();
         Self {
             _lock: lock,
             previous_cache_dir,
@@ -76,16 +76,16 @@ impl EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         match &self.previous_cache_dir {
-            Some(value) => std::env::set_var(zccache_core::config::CACHE_DIR_ENV, value),
-            None => std::env::remove_var(zccache_core::config::CACHE_DIR_ENV),
+            Some(value) => zccache_core::config::EnvKey::ZccacheCacheDir.set_var(value),
+            None => zccache_core::config::EnvKey::ZccacheCacheDir.remove_var(),
         }
         match &self.previous_namespace {
-            Some(value) => std::env::set_var(zccache_core::config::DAEMON_NAMESPACE_ENV, value),
-            None => std::env::remove_var(zccache_core::config::DAEMON_NAMESPACE_ENV),
+            Some(value) => zccache_core::config::EnvKey::ZccacheDaemonNamespace.set_var(value),
+            None => zccache_core::config::EnvKey::ZccacheDaemonNamespace.remove_var(),
         }
         match &self.previous_running_process_disable {
-            Some(value) => std::env::set_var(RUNNING_PROCESS_DISABLE_ENV, value),
-            None => std::env::remove_var(RUNNING_PROCESS_DISABLE_ENV),
+            Some(value) => EnvKey::RunningProcessDisable.set_var(value),
+            None => EnvKey::RunningProcessDisable.remove_var(),
         }
     }
 }
@@ -134,12 +134,17 @@ fn test_daemon_status(endpoint: &str) -> zccache_protocol::DaemonStatus {
 
 #[tokio::test]
 async fn daemon_control_roundtrip_auto_prefers_prost_for_status() {
-    use super::broker::RUNNING_PROCESS_FAKE_BACKEND_ENV;
     use super::test_env::EnvVarGuard;
 
     let _env = EnvVarGuard::set_all(&[
-        (RUNNING_PROCESS_DISABLE_ENV, Some("1".to_string())),
-        (RUNNING_PROCESS_FAKE_BACKEND_ENV, None),
+        (
+            zccache_core::config::EnvKey::RunningProcessDisable,
+            Some("1".to_string()),
+        ),
+        (
+            zccache_core::config::EnvKey::RunningProcessFakeBackend,
+            None,
+        ),
     ]);
     let endpoint = unique_test_endpoint();
     let mut listener = IpcListener::bind(&endpoint).unwrap();
@@ -188,12 +193,17 @@ async fn daemon_control_roundtrip_auto_prefers_prost_for_status() {
 
 #[tokio::test]
 async fn daemon_control_roundtrip_auto_prefers_prost_for_clear() {
-    use super::broker::RUNNING_PROCESS_FAKE_BACKEND_ENV;
     use super::test_env::EnvVarGuard;
 
     let _env = EnvVarGuard::set_all(&[
-        (RUNNING_PROCESS_DISABLE_ENV, Some("1".to_string())),
-        (RUNNING_PROCESS_FAKE_BACKEND_ENV, None),
+        (
+            zccache_core::config::EnvKey::RunningProcessDisable,
+            Some("1".to_string()),
+        ),
+        (
+            zccache_core::config::EnvKey::RunningProcessFakeBackend,
+            None,
+        ),
     ]);
     let endpoint = unique_test_endpoint();
     let mut listener = IpcListener::bind(&endpoint).unwrap();
@@ -260,14 +270,13 @@ async fn daemon_control_roundtrip_auto_prefers_prost_for_clear() {
 /// FrameV1 response on the frame correlation id.
 #[tokio::test]
 async fn broker_lane_control_roundtrip_uses_frame_v1() {
-    use super::broker::RUNNING_PROCESS_FAKE_BACKEND_ENV;
     use super::test_env::EnvVarGuard;
 
     let endpoint = unique_test_endpoint();
     let _env = EnvVarGuard::set_all(&[
-        (RUNNING_PROCESS_DISABLE_ENV, None),
+        (zccache_core::config::EnvKey::RunningProcessDisable, None),
         (
-            RUNNING_PROCESS_FAKE_BACKEND_ENV,
+            zccache_core::config::EnvKey::RunningProcessFakeBackend,
             Some(to_running_process_endpoint(&endpoint)),
         ),
     ]);
@@ -504,10 +513,10 @@ fn running_process_disable_requires_exact_one() {
 
     assert!(!running_process_disabled());
 
-    std::env::set_var(RUNNING_PROCESS_DISABLE_ENV, "true");
+    EnvKey::RunningProcessDisable.set_var("true");
     assert!(!running_process_disabled());
 
-    std::env::set_var(RUNNING_PROCESS_DISABLE_ENV, "1");
+    EnvKey::RunningProcessDisable.set_var("1");
     assert!(running_process_disabled());
 }
 
@@ -895,5 +904,25 @@ fn unparseable_identity_never_matches() {
     assert!(
         !daemon_identity_matches(&fake_identity(1, 1, "boot-a")),
         "a corrupt identity file must not authorise a kill"
+    );
+}
+
+/// The registry spells the broker switch itself; it must stay equal to the
+/// upstream constant running-process (via kernal-api) actually reads.
+#[test]
+fn running_process_disable_key_matches_the_upstream_constant() {
+    assert_eq!(
+        EnvKey::RunningProcessDisable.name(),
+        RUNNING_PROCESS_DISABLE_ENV
+    );
+}
+
+/// The fake-backend seam is read by running-process (via kernal-api); the
+/// registry must keep the upstream spelling.
+#[test]
+fn running_process_fake_backend_key_matches_the_upstream_constant() {
+    assert_eq!(
+        EnvKey::RunningProcessFakeBackend.name(),
+        super::broker::RUNNING_PROCESS_FAKE_BACKEND_ENV
     );
 }

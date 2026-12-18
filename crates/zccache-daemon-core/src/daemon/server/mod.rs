@@ -61,8 +61,6 @@ const REQUEST_CACHE_MAX_ENTRIES: usize = 4096;
 /// cache is still sparse. Memory cost at the cap: ~1.6 MiB. (#453)
 const REQUEST_VALIDATION_CACHE_MAX_ENTRIES: usize = 8192;
 const RSP_CACHE_MAX_ENTRIES: usize = 1024;
-const RUST_MISS_PROFILE_ENV: &str = "ZCCACHE_PROFILE_RUST_MISS";
-const CC_MISS_PROFILE_ENV: &str = "ZCCACHE_PROFILE_CC_MISS";
 const WORKTREE_ROOT_ENV: &str = "ZCCACHE_WORKTREE_ROOT";
 const PATH_REMAP_ENV: &str = "ZCCACHE_PATH_REMAP";
 const REQUEST_ROOT_MARKER: &str = "$ZCCACHE_WORKTREE_ROOT";
@@ -101,6 +99,7 @@ pub(crate) struct EmbeddedDaemon {
     /// so the parity guard can assert against a real embedded service rather
     /// than against the schedule in isolation.
     maintenance_tasks: Vec<&'static str>,
+    shutdown_drain_deadline: std::time::Duration,
 }
 
 pub(crate) struct EmbeddedCompileRequest {
@@ -219,6 +218,7 @@ mod index_reconcile;
 mod inner_trace;
 mod keyed_locks;
 mod keys;
+mod kv_checkpoint;
 mod lifecycle;
 mod link_hash;
 mod link_helpers;

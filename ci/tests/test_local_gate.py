@@ -8,6 +8,8 @@ from pathlib import Path
 import tomllib
 import yaml
 
+from ci import typed_env as _env
+from ci.env_keys import EnvKey
 from ci import local_gate
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,9 +46,9 @@ def test_ci_lint_pin_is_the_same_everywhere() -> None:
 
 
 def test_unified_lint_job_runs_soldr_lint_and_local_gate_lanes_are_wired() -> None:
-    """#622: single `lint` job runs `soldr lint`; local_gate lanes stay consistent."""
+    """#622 / #2433: single `lint` job runs `soldr lint`; local_gate lanes stay consistent."""
     block = _job_block("ci.yml", "lint")
-    assert "soldr lint rust --check --lib --bins" in block
+    assert "soldr lint rust --check --host-only" in block
     assert {c.lane for c in local_gate.checks()} == set(local_gate.LANES)
 
 
@@ -76,9 +78,15 @@ def test_product_clippy_1967_rides_the_hosted_union() -> None:
     assert not any("ci/check_log_audit_registry.py" in argv for argv in argvs)
 
 
-def test_shared_target_dir_is_per_lane_and_off_on_ci() -> None:
+def test_shared_target_dir_is_per_checkout_per_lane_and_off_on_ci(tmp_path: Path) -> None:
     env = {"SOLDR_HOME": "/s"}
-    assert local_gate.shared_target_dir("lint", env) == "/s/cargo-target/zccache/lint"
+    a, b = tmp_path / "zccache", tmp_path / "zccache2"
+    dir_a = local_gate.shared_target_dir("lint", env, a)
+    assert dir_a is not None and dir_a.startswith("/s/cargo-target/zccache-")
+    assert dir_a.endswith("/lint")
+    assert dir_a == local_gate.shared_target_dir("lint", env, a)
+    assert dir_a != local_gate.shared_target_dir("lint", env, b)
+    assert local_gate.shared_target_dir("docs", env, a) != dir_a
     assert local_gate.shared_target_dir("lint", {**env, "CI": "true"}) is None
     assert local_gate.shared_target_dir("lint", {**env, "CARGO_TARGET_DIR": "/t"}) is None
 
@@ -218,27 +226,25 @@ def test_rustc_argfile_regressions_run_in_hosted_ci() -> None:
 
 
 def test_integration_workflow_summary_handles_colored_nextest(tmp_path) -> None:
-    import os
     import subprocess
     block = _job_block('integration.yml', 'integration')
     script = block.split('          if [ $status -ne 0 ]; then', 1)[1].split('          exit $status', 1)[0]
     (tmp_path / 'test-output.txt').write_text('\x1b[31;1m        FAIL\x1b[0m [0.3s] crate test_name\n')
     summary = tmp_path / 'summary'
     proc = subprocess.run(['bash', '-c', 'status=100\nif [ $status -ne 0 ]; then' + script], cwd=tmp_path,
-                          env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)}, timeout=10)
+                          env=_env.child_env(values={EnvKey.GITHUB_STEP_SUMMARY: str(summary)}), timeout=10)
     assert proc.returncode == 0
     assert 'FAIL [0.3s] crate test_name' in ' '.join(summary.read_text().split())
 
 
 def test_integration_workflow_unknown_failure_is_explicit(tmp_path) -> None:
-    import os
     import subprocess
     block = _job_block('integration.yml', 'integration')
     script = block.split('          if [ $status -ne 0 ]; then', 1)[1].split('          exit $status', 1)[0]
     (tmp_path / 'test-output.txt').write_text('runner disappeared\n')
     summary = tmp_path / 'summary'
     subprocess.run(['bash', '-c', 'status=137\nif [ $status -ne 0 ]; then' + script], cwd=tmp_path,
-                   env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)}, timeout=10, check=True)
+                   env=_env.child_env(values={EnvKey.GITHUB_STEP_SUMMARY: str(summary)}), timeout=10, check=True)
     assert 'unknown failure (exit 137)' in summary.read_text()
 
 
@@ -254,7 +260,11 @@ def test_soldr_lint_covers_the_skipped_lint_jobs() -> None:
     from ci import lint
 
     config = metadata["soldr"]["lint"]
-    assert config["steps"] == ["fmt", "clippy", "dylint"]
+    # zccache#2433: built-in `clippy` and `dylint` are omitted so `soldr lint`
+    # does not run redundant default-feature host Clippy or Linux Dylint ahead
+    # of `ci.lint --ci-extras`'s hosted Clippy and 3-OS product Dylint passes.
+    assert config["steps"] == ["fmt"]
+    assert config["dylint_targets"] == ["lib", "bins"]
     extras = [" ".join(extra) for extra in config["extra"]]
     assert any("ci/check_dylint_wiring.py" in extra for extra in extras), extras
     assert any("ci.lint --ci-extras" in extra for extra in extras), extras
@@ -277,7 +287,7 @@ def test_hosted_test_jobs_do_not_depend_on_local_attestations() -> None:
     gate = tomllib.loads((ROOT / "local-gate.toml").read_text())["gate"]
     attestations = yaml.safe_load((ROOT / "ci-attestations.yml").read_text())
     assert set(gate["lanes"]) == {"lint", "py-static"}
-    assert gate["lanes"]["lint"]["run"] == ["soldr", "lint", "rust", "--check", "--lib", "--bins"]
+    assert gate["lanes"]["lint"]["run"] == ["soldr", "lint", "rust", "--check"]
     assert {g["lane"] for g in attestations["gates"].values()} == {"lint", "py-static"}
     assert all("pytest" not in check.argv for check in local_gate.checks())
     assert all(check.argv[0] != "bosn" for check in local_gate.checks())

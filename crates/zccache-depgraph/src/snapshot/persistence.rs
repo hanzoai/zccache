@@ -68,6 +68,12 @@ pub fn inject_save_failures_for_tests(scope: &Path, count: usize) {
     *slot = (count > 0).then(|| (scope.to_string_lossy().into_owned(), count));
 }
 
+/// Test seam: consume one pending injected save failure matching `path`.
+#[doc(hidden)]
+pub fn take_injected_save_failure_for_tests(path: &Path) -> bool {
+    take_injected_failure(path)
+}
+
 fn take_injected_failure(path: &Path) -> bool {
     let mut slot = INJECTED_SAVE_FAILURES
         .lock_for(zccache_core::sync::STATE_TIMEOUT)
@@ -176,20 +182,57 @@ pub fn save_to_file_with(
         .blocking_acquire_for(zccache_core::sync::STATE_TIMEOUT);
     // GC removals must join the per-entry commit before a checkpoint is reported durable.
     graph.trim(opts.ttl);
-    let payload = fit_to_budget(graph, opts)?;
     if path.with_extension("entries").exists() {
-        graph.checkpoint_incremental_locked(path)?;
+        if opts.fail_injection || take_injected_failure(path) {
+            return Err(SnapshotError::Io(std::io::Error::other(
+                "injected depgraph save failure",
+            )));
+        }
+        return graph.checkpoint_incremental_locked_with(path, opts);
     }
+    let pending: Vec<_> = graph
+        .pending_contexts
+        .iter()
+        .map(|entry| *entry.key())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|key| graph.pending_contexts.remove(&key))
+        .collect();
+    let was_cleared = graph
+        .clear_requested
+        .swap(false, std::sync::atomic::Ordering::AcqRel);
+    let restore_pending = || {
+        for (key, stamp) in &pending {
+            graph.pending_contexts.entry(*key).or_insert(*stamp);
+        }
+        if was_cleared {
+            graph
+                .clear_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+
+    let payload = match fit_to_budget(graph, opts) {
+        Ok(payload) => payload,
+        Err(error) => {
+            restore_pending();
+            return Err(error);
+        }
+    };
 
     // Atomic write: write to .tmp, then rename.
     let tmp_path = path.with_extension("bin.tmp");
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            restore_pending();
+            return Err(error.into());
+        }
     }
 
     let written = write_tmp(&tmp_path, &payload, opts.fail_injection);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
+        restore_pending();
         return Err(e);
     }
 
@@ -197,6 +240,7 @@ pub fn save_to_file_with(
     let _ = std::fs::remove_file(path);
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
+        restore_pending();
         return Err(e.into());
     }
 

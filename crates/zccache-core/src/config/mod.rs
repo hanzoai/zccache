@@ -8,6 +8,8 @@
 //! unchanged once the root crate re-exports `zccache_core` as `core`.
 
 pub mod cleanup;
+mod env_child;
+pub mod env_key;
 mod env_policy;
 mod materialization_mode;
 pub mod namespace;
@@ -72,6 +74,8 @@ pub const COLOCATE_ENV: &str = "ZCCACHE_COLOCATE";
 // ---------------------------------------------------------------------------
 
 pub use cleanup::{cleanup_legacy_temp_root_state, cleanup_stale_depfile_dirs};
+pub use env_child::{ui_build_env, DaemonConfig, DeclaredInputs};
+pub use env_key::{snapshot_vars, snapshot_vars_os, CommandEnvExt, EnvKey, SpawnSpecEnvExt};
 #[cfg(test)]
 pub(crate) use env_policy::lock_watchdog_disabled_by;
 #[allow(deprecated)]
@@ -82,7 +86,7 @@ pub use env_policy::{
     mtime_floor_disable_requested, native_crash_capture_enabled, no_spawn_error,
     owned_flag_enabled, pack_artifacts_enabled, probe_bypass_enabled, quiet_enabled,
     strict_daemon_enabled, summary_verbose_enabled, zccache_disabled,
-    EnvironmentVariableDeclaration, EnvironmentVariableKind, CACHE_TEST_BINS_ENV,
+    EnvironmentVariableDeclaration, EnvironmentVariableKind, PathSetting, CACHE_TEST_BINS_ENV,
     DIRECT_FALLBACK_ENV, ENVIRONMENT_VARIABLES, LOCK_WATCHDOG_ENV, NATIVE_CRASH_CAPTURE_ENV,
     NO_SPAWN_ENV, SOLDR_LOCK_WATCHDOG_ENV, STRICT_DAEMON_ENV,
 };

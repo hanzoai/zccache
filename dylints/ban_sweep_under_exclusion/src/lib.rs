@@ -1,10 +1,14 @@
-#![feature(rustc_private)]
+#![feature(rustc_private, default_field_values)]
 extern crate rustc_abi;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
+
+#[allow(dead_code)]
+#[path = "../../../crates/zccache-core/src/config/env_key.rs"]
+mod env_key;
 
 mod blocking_transfer;
 mod checked_transfer;
@@ -25,12 +29,13 @@ mod ordered_drop;
 mod output_policy;
 mod runtime_mir;
 extern crate rustc_lint;
+extern crate rustc_lint_defs;
 extern crate rustc_session;
 extern crate rustc_span;
 
 dylint_linting::dylint_library!();
 
-rustc_session::declare_lint! {
+rustc_lint_defs::declare_lint! {
     /// Confine recursive deletion to cleanup owners and keep it outside exclusion.
     pub BAN_SWEEP_UNDER_EXCLUSION,
     Deny,
@@ -45,7 +50,7 @@ use rustc_span::{FileName, RemapPathScopeComponents, Span};
 struct BanSweepUnderExclusion<'tcx> {
     effects: effects::Cache<'tcx>,
 }
-rustc_session::impl_lint_pass!(BanSweepUnderExclusion<'_> => [BAN_SWEEP_UNDER_EXCLUSION]);
+rustc_lint_defs::impl_lint_pass!(BanSweepUnderExclusion<'_> => [BAN_SWEEP_UNDER_EXCLUSION]);
 
 #[unsafe(no_mangle)]
 pub fn register_lints(_: &rustc_session::Session, store: &mut rustc_lint::LintStore) {
@@ -216,7 +221,9 @@ fn emit(cx: &LateContext<'_>, span: Span, message: &str) {
 /// `ZCCACHE_DYLINT_EXPLAIN=1` attaches the effect and held-guard notes. They
 /// stay opt-in so the UI fixtures keep their stable primary diagnostics.
 fn emit_explained(cx: &LateContext<'_>, span: Span, message: &str, notes: Vec<String>) {
-    let explain = std::env::var_os("ZCCACHE_DYLINT_EXPLAIN").is_some_and(|value| value == "1");
+    let explain = crate::env_key::EnvKey::ZccacheDylintExplain
+        .get_os()
+        .is_some_and(|value| value == "1");
     cx.opt_span_lint(
         BAN_SWEEP_UNDER_EXCLUSION,
         Some(span),
@@ -249,8 +256,8 @@ fn ui() {
             .as_nanos(),
     ));
     std::fs::File::create_new(&trace).unwrap();
-    let previous_trace = std::env::var_os("ZCCACHE_DYLINT_EXPLAIN_TRACE");
-    std::env::set_var("ZCCACHE_DYLINT_EXPLAIN_TRACE", &trace);
+    let previous_trace = crate::env_key::EnvKey::ZccacheDylintExplainTrace.get_os();
+    crate::env_key::EnvKey::ZccacheDylintExplainTrace.set_var(&trace);
     ui_test_support::run(env!("CARGO_PKG_NAME"), env!("CARGO_MANIFEST_DIR"));
     let summaries = std::fs::read_to_string(&trace).unwrap();
     assert_eq!(
@@ -269,6 +276,24 @@ fn ui() {
             .count(),
         1,
         "a complete destructor summary must be reused across recursive roots: {}\n{summaries}",
+        trace.display()
+    );
+    assert_eq!(
+        summaries
+            .lines()
+            .filter(|line| { line.starts_with("drop analysis ") && line.ends_with("DagSweep") })
+            .count(),
+        1,
+        "a complete leaf destructor in a cyclic DAG must be reused across roots: {}\n{summaries}",
+        trace.display()
+    );
+    assert_eq!(
+        summaries
+            .lines()
+            .filter(|line| { line.starts_with("drop analysis ") && line.ends_with("Dag22") })
+            .count(),
+        4,
+        "incomplete drop summaries in a cyclic DAG must be memoized within each root (drop(first), drop(second), and 2 unwind fields), then discarded: {}\n{summaries}",
         trace.display()
     );
     assert_eq!(
@@ -304,8 +329,8 @@ fn ui() {
         trace.display()
     );
     match previous_trace {
-        Some(value) => std::env::set_var("ZCCACHE_DYLINT_EXPLAIN_TRACE", value),
-        None => std::env::remove_var("ZCCACHE_DYLINT_EXPLAIN_TRACE"),
+        Some(value) => crate::env_key::EnvKey::ZccacheDylintExplainTrace.set_var(value),
+        None => crate::env_key::EnvKey::ZccacheDylintExplainTrace.remove_var(),
     }
     let _directory =
         ui_test_support::CurrentDirGuard::set(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));

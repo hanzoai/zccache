@@ -69,11 +69,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
+use zccache_core::config::CommandEnvExt as _;
 
 const DEFAULT_N: usize = 16;
 const DEFAULT_BUDGET_SECS: u64 = 90;
-const N_ENV: &str = "ZCCACHE_SPAWN_STORM_N";
-const BUDGET_ENV: &str = "ZCCACHE_SPAWN_STORM_BUDGET_SECS";
+const N_ENV: zccache_core::config::EnvKey = zccache_core::config::EnvKey::ZccacheSpawnStormN;
+const BUDGET_ENV: zccache_core::config::EnvKey =
+    zccache_core::config::EnvKey::ZccacheSpawnStormBudgetSecs;
 /// Pinned daemon namespace for every invocation. Development builds otherwise
 /// synthesize a `<version>-<exe hash>` namespace (#1362 / #1394), which places
 /// daemon logs under `<root>/v<VERSION>/daemon-state/<namespace>/logs/` and
@@ -101,8 +103,11 @@ fn binary_path(stem: &str) -> PathBuf {
 fn stop_daemon(zccache: &Path, cache_dir: &Path) {
     let _ = Command::new(zccache)
         .arg("stop")
-        .env("ZCCACHE_CACHE_DIR", cache_dir)
-        .env("ZCCACHE_DAEMON_NAMESPACE", TEST_DAEMON_NAMESPACE)
+        .env_key(zccache_core::config::EnvKey::ZccacheCacheDir, cache_dir)
+        .env_key(
+            zccache_core::config::EnvKey::ZccacheDaemonNamespace,
+            TEST_DAEMON_NAMESPACE,
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -123,9 +128,12 @@ fn run_one_wrapper(
     let mut cmd = Command::new(zccache);
     cmd.arg(echo_shim)
         .arg("0")
-        .env("ZCCACHE_CACHE_DIR", cache_dir)
-        .env("ZCCACHE_DAEMON_NAMESPACE", TEST_DAEMON_NAMESPACE)
-        .env_remove("ZCCACHE_SESSION_ID")
+        .env_key(zccache_core::config::EnvKey::ZccacheCacheDir, cache_dir)
+        .env_key(
+            zccache_core::config::EnvKey::ZccacheDaemonNamespace,
+            TEST_DAEMON_NAMESPACE,
+        )
+        .env_remove_key(zccache_core::config::EnvKey::ZccacheSessionId)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -180,15 +188,16 @@ fn parse_lifecycle_events(logs_dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
+fn env_usize(name: zccache_core::config::EnvKey, default: usize) -> usize {
+    name.var()
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
 
-fn env_secs(name: &str, default: u64) -> Duration {
-    let secs = std::env::var(name)
+fn env_secs(name: zccache_core::config::EnvKey, default: u64) -> Duration {
+    let secs = name
+        .var()
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default);

@@ -37,12 +37,14 @@ mod empty_system_includes;
 mod env_lock_bound;
 mod env_precision_1806;
 mod exec_probe;
+mod external_out_dir_remap;
 mod fingerprint;
 mod fingerprint_encoding;
 mod fs_matrix;
 mod ignored_input_freshness;
 mod index_writer_gone;
 mod input_freshness;
+mod kv_cutover;
 mod link_cache;
 mod link_env_1806;
 mod metadata_deferred;
@@ -173,10 +175,10 @@ impl CacheDirEnvGuard {
     }
 
     fn set_with_lock(path: &Path, lock: std::sync::MutexGuard<'static, ()>) -> Self {
-        let previous_cache_dir = std::env::var_os(crate::core::config::CACHE_DIR_ENV);
-        let previous_namespace = std::env::var_os(crate::core::config::DAEMON_NAMESPACE_ENV);
-        std::env::set_var(crate::core::config::CACHE_DIR_ENV, path);
-        std::env::remove_var(crate::core::config::DAEMON_NAMESPACE_ENV);
+        let previous_cache_dir = zccache_core::config::EnvKey::ZccacheCacheDir.get_os();
+        let previous_namespace = zccache_core::config::EnvKey::ZccacheDaemonNamespace.get_os();
+        zccache_core::config::EnvKey::ZccacheCacheDir.set_var(path);
+        zccache_core::config::EnvKey::ZccacheDaemonNamespace.remove_var();
         Self {
             _lock: lock,
             previous_cache_dir,
@@ -186,10 +188,10 @@ impl CacheDirEnvGuard {
 
     pub(super) fn set_with_namespace(path: &Path, namespace: &str) -> Self {
         let lock = Self::lock();
-        let previous_cache_dir = std::env::var_os(crate::core::config::CACHE_DIR_ENV);
-        let previous_namespace = std::env::var_os(crate::core::config::DAEMON_NAMESPACE_ENV);
-        std::env::set_var(crate::core::config::CACHE_DIR_ENV, path);
-        std::env::set_var(crate::core::config::DAEMON_NAMESPACE_ENV, namespace);
+        let previous_cache_dir = zccache_core::config::EnvKey::ZccacheCacheDir.get_os();
+        let previous_namespace = zccache_core::config::EnvKey::ZccacheDaemonNamespace.get_os();
+        zccache_core::config::EnvKey::ZccacheCacheDir.set_var(path);
+        zccache_core::config::EnvKey::ZccacheDaemonNamespace.set_var(namespace);
         Self {
             _lock: lock,
             previous_cache_dir,
@@ -201,14 +203,14 @@ impl CacheDirEnvGuard {
 impl Drop for CacheDirEnvGuard {
     fn drop(&mut self) {
         match &self.previous_cache_dir {
-            Some(previous) => std::env::set_var(crate::core::config::CACHE_DIR_ENV, previous),
-            None => std::env::remove_var(crate::core::config::CACHE_DIR_ENV),
+            Some(previous) => zccache_core::config::EnvKey::ZccacheCacheDir.set_var(previous),
+            None => zccache_core::config::EnvKey::ZccacheCacheDir.remove_var(),
         }
         match &self.previous_namespace {
             Some(previous) => {
-                std::env::set_var(crate::core::config::DAEMON_NAMESPACE_ENV, previous);
+                zccache_core::config::EnvKey::ZccacheDaemonNamespace.set_var(previous);
             }
-            None => std::env::remove_var(crate::core::config::DAEMON_NAMESPACE_ENV),
+            None => zccache_core::config::EnvKey::ZccacheDaemonNamespace.remove_var(),
         }
     }
 }

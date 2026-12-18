@@ -26,10 +26,6 @@ use std::io::Write as _;
 /// rejects older / newer snapshots instead of mis-decoding them.
 pub(super) const FORMAT_VERSION: u32 = 3;
 
-/// Env override (milliseconds) for the `<compiler> -vV` identity probe
-/// timeout. See [`rustc_probe_timeout`].
-const RUSTC_PROBE_TIMEOUT_ENV: &str = "ZCCACHE_RUSTC_PROBE_TIMEOUT_MS";
-
 /// Default `<compiler> -vV` probe timeout (ms). The probe is a ~10 ms cold-path
 /// optimization; no legitimate `-vV` runs anywhere near this. A generous bound
 /// is fine here (unlike a compile/link, `-vV` is tiny and fixed-cost) and stops
@@ -39,7 +35,8 @@ const RUSTC_PROBE_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 
 /// Resolve the `-vV` probe timeout from the environment.
 fn rustc_probe_timeout() -> std::time::Duration {
-    std::env::var(RUSTC_PROBE_TIMEOUT_ENV)
+    zccache_core::config::EnvKey::ZccacheRustcProbeTimeoutMs
+        .var()
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(std::time::Duration::from_millis)
@@ -588,6 +585,45 @@ impl CompilerHashCache {
     ///
     /// Returns I/O errors from `create_dir_all`, `write`, `rename`, or
     /// bincode serialization.
+    pub(super) fn encode_snapshot_bytes(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let entries: Vec<(CompilerHashKey, CompilerHashEntry)> = self
+            .entries
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let snapshot = PersistedCompilerHashes {
+            version: FORMAT_VERSION,
+            entries,
+        };
+        bincode::serialize(&snapshot)
+            .map(Some)
+            .map_err(|e| std::io::Error::other(format!("bincode serialize: {e}")))
+    }
+
+    pub(super) fn decode_snapshot_bytes(bytes: &[u8]) -> std::io::Result<Self> {
+        let snapshot: PersistedCompilerHashes = bincode::deserialize(bytes)
+            .map_err(|e| std::io::Error::other(format!("bincode deserialize: {e}")))?;
+        if snapshot.version != FORMAT_VERSION {
+            return Err(std::io::Error::other(format!(
+                "compiler hash cache version mismatch: file={}, expected={}",
+                snapshot.version, FORMAT_VERSION
+            )));
+        }
+        let entries = DashMap::with_capacity(snapshot.entries.len());
+        for (key, value) in snapshot.entries {
+            entries.insert(key, value);
+        }
+        Ok(Self {
+            entries,
+            scoped_entries: DashMap::new(),
+            probes: KeyedLocks::default(),
+            dirty: AtomicBool::new(false),
+        })
+    }
+
     pub(super) fn save_to_disk(&self, path: &Path) -> std::io::Result<()> {
         let entries: Vec<(CompilerHashKey, CompilerHashEntry)> = self
             .entries
@@ -896,9 +932,9 @@ pub(super) async fn hash_dylint_driver_identity_async(
     path: std::path::PathBuf,
     client_env: Vec<(String, String)>,
 ) -> Option<ContentHash> {
-    let cmd = client_env.into_iter().fold(
+    let cmd = super::client_env::overlay_probe_env(
         super::compiler_spawn::compiler_identity_probe_spawn(&path, "-V"),
-        |spec, (key, value)| spec.env(key, value),
+        client_env,
     );
     let timeout = rustc_probe_timeout();
     match output_within_async(&path, cmd, timeout).await {

@@ -29,7 +29,7 @@ def test_setup_soldr_run_leaves_the_dylint_scope_to_soldr(monkeypatch) -> None:
     """SOLDR_DYLINT_TOOLCHAIN marks a *nested* Dylint scope. Under setup-soldr it
     must be absent, or soldr never writes the success marker and setup-soldr
     skips the dylint-cache and dylint-output-cache saves."""
-    for env in _captured_envs(monkeypatch, "nightly-2026-08-15"):
+    for env in _captured_envs(monkeypatch, "nightly-2026-11-13"):
         assert "SOLDR_DYLINT_TOOLCHAIN" not in env
 
 
@@ -99,6 +99,7 @@ def test_product_wait_lint_fails_from_the_single_capped_run(monkeypatch, tmp_pat
 
     monkeypatch.setattr(lint, "DYLINT_FEATURE_BASELINE", baseline)
     monkeypatch.setattr(lint.subprocess, "run", fake_run)
+    monkeypatch.setattr(lint, "_prebuilt_workspace_dylint_dir", lambda _env: None)
     assert lint.dylint_product_pass({}, [None, "x86_64-pc-windows-msvc"]) == 1
     assert len(commands) == 1
     assert "--message-format=json" in commands[0]

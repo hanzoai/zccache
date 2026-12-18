@@ -5,43 +5,53 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use zccache_core::config::{CommandEnvExt as _, EnvKey};
 
 const GOOD: &str = "#[test] fn ok() {}\n";
 const BROKEN: &str = "pub fn broken() { missing_agent_fixture_symbol(); }\n";
 
 /// Stops the fixture's daemon even when an assertion fails.
 pub(super) struct Daemon<'a> {
-    pub(super) envs: &'a [(&'static str, PathBuf)],
+    pub(super) envs: &'a [(EnvKey, PathBuf)],
 }
 
 impl Drop for Daemon<'_> {
     fn drop(&mut self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_zccache"))
             .arg("stop")
-            .envs(self.envs.iter().map(|(name, value)| (*name, value)))
+            .env_keys(self.envs)
             .output();
     }
 }
 
-pub(super) fn cargo(project: &Path, verb: &str, target: &Path, envs: &[(&str, PathBuf)]) -> Output {
+pub(super) fn cargo(
+    project: &Path,
+    verb: &str,
+    target: &Path,
+    envs: &[(EnvKey, PathBuf)],
+) -> Output {
     Command::new("soldr")
         // The cache root below is fixture-owned, not stale workspace state.
         .args(["--trust-inherited-soldr-env", "cargo", verb])
-        .env("SOLDR_ALLOW_UNPINNED", "0")
-        .env("SOLDR_PORCELAIN", "0")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_key(zccache_core::config::EnvKey::SoldrAllowUnpinned, "0")
+        .env_key(zccache_core::config::EnvKey::SoldrPorcelain, "0")
+        .env_remove_key(zccache_core::config::EnvKey::RustcWorkspaceWrapper)
         // Each fixture command models a new user invocation, not a recursive
         // Soldr front door inherited from the outer `soldr cargo test`.
-        .env_remove("IN_SOLDR_PID")
-        .env_remove("IN_SOLDR_ROLE")
+        .env_remove_key(zccache_core::config::EnvKey::InSoldrPid)
+        .env_remove_key(zccache_core::config::EnvKey::InSoldrRole)
         // The outer harness may build its experimental binary uncached;
         // that policy must not disable the cache exercised by this fixture.
-        .env_remove("SOLDR_CACHE_ENABLED")
-        .env_remove("ZCCACHE_DISABLE")
+        .env_remove_key(zccache_core::config::EnvKey::SoldrCacheEnabled)
+        .env_remove_key(zccache_core::config::EnvKey::ZccacheDisable)
+        // Outer CI jobs (e.g. MSRV) export `RUSTFLAGS="-D warnings"`, which
+        // would turn intentional fixture warnings into hard compile errors.
+        .env_remove_key(zccache_core::config::EnvKey::Rustflags)
+        .env_remove_key(zccache_core::config::EnvKey::CargoEncodedRustflags)
         .current_dir(project)
-        .env("CARGO_TARGET_DIR", target)
-        .env("CARGO_TERM_COLOR", "never")
-        .envs(envs.iter().map(|(name, value)| (*name, value)))
+        .env_key(zccache_core::config::EnvKey::CargoTargetDir, target)
+        .env_key(zccache_core::config::EnvKey::CargoTermColor, "never")
+        .env_keys(envs)
         .output()
         .unwrap_or_else(|error| panic!("cargo {verb} failed to start: {error}"))
 }
@@ -106,10 +116,10 @@ fn edit_after_test_build(verb: &str, mode: &str, project_name: &str, prime: bool
     let zccache = env!("CARGO_BIN_EXE_zccache");
     let namespace = format!("i2002t-{}", std::process::id());
     let envs = [
-        ("SOLDR_RUSTC_WRAPPER", PathBuf::from(zccache)),
-        ("SOLDR_ZCCACHE_MODE", PathBuf::from(mode)),
-        ("ZCCACHE_CACHE_DIR", cache.clone()),
-        ("ZCCACHE_DAEMON_NAMESPACE", PathBuf::from(namespace)),
+        (EnvKey::SoldrRustcWrapper, PathBuf::from(zccache)),
+        (EnvKey::SoldrZccacheMode, PathBuf::from(mode)),
+        (EnvKey::ZccacheCacheDir, cache.clone()),
+        (EnvKey::ZccacheDaemonNamespace, PathBuf::from(namespace)),
     ];
     let _daemon = Daemon { envs: &envs };
 
@@ -145,7 +155,7 @@ fn edit_after_test_build(verb: &str, mode: &str, project_name: &str, prime: bool
         &project,
         verb,
         &fixture.path().join("control-target"),
-        &[("SOLDR_RUSTC_WRAPPER", PathBuf::from("none"))],
+        &[(EnvKey::SoldrRustcWrapper, PathBuf::from("none"))],
     );
     // Rustc may render native Windows separators in source locations.
     let stderr = String::from_utf8_lossy(&checked.stderr).replace('\\', "/");

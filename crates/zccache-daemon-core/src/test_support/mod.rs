@@ -11,6 +11,7 @@
 use crate::core::NormalizedPath;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use zccache_core::config::CommandEnvExt as _;
 
 pub mod miss_overhead;
 
@@ -29,11 +30,13 @@ pub fn ensure_clang_tool_chain_on_path() {
         if let Some(bin_dir) = clang_tool_chain_bin_dir() {
             if bin_dir.is_dir() {
                 // Prepend to PATH
-                let path_var = std::env::var_os("PATH").unwrap_or_default();
+                let path_var = zccache_core::config::EnvKey::Path
+                    .get_os()
+                    .unwrap_or_default();
                 let mut paths = vec![bin_dir];
                 paths.extend(std::env::split_paths(&path_var).map(Into::into));
                 let new_path = std::env::join_paths(paths).unwrap();
-                std::env::set_var("PATH", &new_path);
+                zccache_core::config::EnvKey::Path.set_var(&new_path);
             }
         }
     });
@@ -41,8 +44,9 @@ pub fn ensure_clang_tool_chain_on_path() {
 
 /// Returns the clang-tool-chain bin directory for the current platform, if it exists.
 fn clang_tool_chain_bin_dir() -> Option<NormalizedPath> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
+    let home = zccache_core::config::EnvKey::Userprofile
+        .var()
+        .or_else(|_| zccache_core::config::EnvKey::Home.var())
         .ok()?;
 
     let (platform, arch) = if cfg!(target_os = "windows") {
@@ -93,7 +97,7 @@ fn clang_tool_chain_bin_dir() -> Option<NormalizedPath> {
 /// Call [`ensure_clang_tool_chain_on_path`] first to make clang-tool-chain
 /// binaries discoverable.
 pub fn find_on_path(name: &str) -> Option<NormalizedPath> {
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = zccache_core::config::EnvKey::Path.get_os()?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -125,9 +129,29 @@ pub fn find_clang_cl() -> Option<NormalizedPath> {
     find_on_path("clang-cl")
 }
 
-/// Find `rustc` on PATH.
+/// Find the real toolchain `rustc`.
+///
+/// The `rustc` on PATH is often a dispatcher -- a rustup proxy or a soldr
+/// toolchain shim -- that needs `HOME`/`RUSTUP_HOME` to pick a toolchain.
+/// The embedded executor runs compilers in a private environment without
+/// them, so a dispatcher fails there ("no home directory found"). Resolve
+/// `<sysroot>/bin/rustc` once through the dispatcher instead, falling back to
+/// the PATH entry when the sysroot cannot be read.
 pub fn find_rustc() -> Option<NormalizedPath> {
-    find_on_path("rustc")
+    let dispatcher = find_on_path("rustc")?;
+    let real = std::process::Command::new(dispatcher.as_path())
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|sysroot| {
+            std::path::Path::new(sysroot.trim())
+                .join("bin")
+                .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
+        })
+        .filter(|path| path.is_file());
+    Some(real.map_or(dispatcher, NormalizedPath::from))
 }
 
 // ─── Integration test timeout ───────────────────────────────────────────────
@@ -144,6 +168,18 @@ pub async fn test_timeout<F: std::future::Future<Output = ()>>(f: F) {
     tokio::time::timeout(INTEGRATION_TEST_TIMEOUT, f)
         .await
         .expect("integration test timed out after 30s — daemon may be unresponsive");
+}
+
+/// Hang watchdog for tests whose body runs nested builds (e.g. Dylint cache
+/// tests). Those take as long as the host lets them; this bounds a real hang,
+/// not latency, so it must stay far above the loaded-runner worst case.
+pub const BUILD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Like [`test_timeout`] for tests that run nested builds.
+pub async fn build_test_timeout<F: std::future::Future<Output = ()>>(f: F) {
+    tokio::time::timeout(BUILD_TEST_TIMEOUT, f)
+        .await
+        .expect("nested-build integration test timed out after 600s — daemon may be unresponsive");
 }
 
 // ─── Temp directories ───────────────────────────────────────────────────────
@@ -623,7 +659,7 @@ pub struct MesonBuildResult {
 /// Compute a PATH value that includes the ninja binary's directory.
 fn path_with_ninja(ninja_bin: &Path) -> String {
     let ninja_dir = ninja_bin.parent().unwrap_or(Path::new("."));
-    let path_var = std::env::var("PATH").unwrap_or_default();
+    let path_var = zccache_core::config::EnvKey::Path.var().unwrap_or_default();
     format!(
         "{}{}{}",
         ninja_dir.to_string_lossy(),
@@ -633,11 +669,13 @@ fn path_with_ninja(ninja_bin: &Path) -> String {
 }
 
 /// Apply extra environment variables + PATH to a command.
-fn apply_env(cmd: &mut std::process::Command, path: &str, extra_env: &[(&str, &str)]) {
-    cmd.env("PATH", path);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
+fn apply_env(
+    cmd: &mut std::process::Command,
+    path: &str,
+    extra_env: &[(zccache_core::config::EnvKey, &str)],
+) {
+    cmd.env_key(zccache_core::config::EnvKey::Path, path);
+    cmd.env_keys(extra_env);
 }
 
 impl MesonProject {
@@ -721,7 +759,7 @@ endian = 'little'
         native_file: &Path,
         meson_bin: &Path,
         ninja_bin: &Path,
-        extra_env: &[(&str, &str)],
+        extra_env: &[(zccache_core::config::EnvKey, &str)],
     ) -> MesonBuildResult {
         // Clean build dir
         if build_dir.exists() {
@@ -775,7 +813,11 @@ endian = 'little'
     }
 
     /// Run a ninja rebuild (after clean), returning the build time in milliseconds.
-    pub fn ninja_rebuild(ninja_bin: &Path, build_dir: &Path, extra_env: &[(&str, &str)]) -> u128 {
+    pub fn ninja_rebuild(
+        ninja_bin: &Path,
+        build_dir: &Path,
+        extra_env: &[(zccache_core::config::EnvKey, &str)],
+    ) -> u128 {
         let path = path_with_ninja(ninja_bin);
         Self::run_ninja(ninja_bin, build_dir, &path, extra_env)
     }
@@ -785,7 +827,7 @@ endian = 'little'
         ninja_bin: &Path,
         build_dir: &Path,
         path: &str,
-        extra_env: &[(&str, &str)],
+        extra_env: &[(zccache_core::config::EnvKey, &str)],
     ) -> u128 {
         let t = std::time::Instant::now();
         let mut cmd = std::process::Command::new(ninja_bin);

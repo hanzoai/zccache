@@ -18,6 +18,10 @@ mod maintenance;
 mod register;
 mod update;
 
+#[cfg(test)]
+#[path = "tests/normalized_inputs.rs"]
+mod normalized_input_tests;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -211,11 +215,11 @@ pub struct DepGraph {
     /// and `new()` populate the maps directly rather than through the
     /// mutating methods below, so the on-disk content and the in-memory
     /// content agree until the first real mutation.
-    pub(super) dirty: AtomicBool,
+    pub(crate) dirty: AtomicBool,
     pub(crate) persistence_gate: std::sync::Arc<zccache_core::sync::Gate>,
     // Keep persistence bookkeeping off the graph value carried by load-result enums.
-    pub(super) pending_contexts: Box<DashMap<ContextKey, Option<u64>>>,
-    pub(super) migration_requested: AtomicBool,
+    pub(crate) pending_contexts: Box<DashMap<ContextKey, Option<u64>>>,
+    pub(crate) migration_requested: AtomicBool,
     pub(crate) clear_requested: AtomicBool,
     pub(crate) legacy_rejected: AtomicBool,
     pub(crate) journal_state: zccache_artifact::journal::JournalState,
@@ -274,7 +278,11 @@ pub struct ContextRegistration {
 pub(super) fn depgraph_update_profile_enabled() -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("ZCCACHE_PROFILE_CC_MISS").is_some())
+    *FLAG.get_or_init(|| {
+        zccache_core::config::EnvKey::ZccacheProfileCcMiss
+            .get_os()
+            .is_some()
+    })
 }
 
 pub(super) fn rebase_project_path(
