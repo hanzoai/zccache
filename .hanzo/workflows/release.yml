@@ -1,0 +1,36 @@
+# Cross-architecture release pipeline for hanzoai/zccache on ci.hanzo.ai.
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-amd64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build zccache release binary
+        run: |
+          cargo build --locked --config 'build.rustc-wrapper=""' --release --target "${{ matrix.target }}" -p zccache --features zccache-bin --bin zccache
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/zccache" dist/zccache
+          tar -C dist -czf "zccache-${{ github.ref_name }}-${{ matrix.os }}.tar.gz" zccache
+          sha256sum "zccache-${{ github.ref_name }}-${{ matrix.os }}.tar.gz" > "zccache-${{ github.ref_name }}-${{ matrix.os }}.tar.gz.sha256"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zccache-${{ matrix.os }}
+          path: |
+            zccache-${{ github.ref_name }}-${{ matrix.os }}.tar.gz
+            zccache-${{ github.ref_name }}-${{ matrix.os }}.tar.gz.sha256

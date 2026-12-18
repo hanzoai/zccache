@@ -56,6 +56,13 @@ pub const LOCK_WATCHDOG_ENV: &str = "ZCCACHE_LOCK_WATCHDOG";
 /// soldr-facing alias of [`LOCK_WATCHDOG_ENV`] so one runner environment
 /// configures soldr's embedded zccache.
 pub const SOLDR_LOCK_WATCHDOG_ENV: &str = "SOLDR_LOCK_WATCHDOG";
+/// Default-on direct compiler fallback when the daemon is unavailable or
+/// loses a request after the daemon is confirmed gone; `0`/`false`/`no`/`off`
+/// disables it and restores strict daemon refusal.
+pub const DIRECT_FALLBACK_ENV: &str = "ZCCACHE_DIRECT_FALLBACK";
+/// Set this to `1` or `true` to refuse uncached direct compiler execution
+/// (exit 125 / 1) when the daemon is unavailable or drops a request.
+pub const STRICT_DAEMON_ENV: &str = "ZCCACHE_STRICT_DAEMON";
 
 /// The complete registry for zccache-owned boolean switches.
 ///
@@ -133,6 +140,16 @@ pub const ENVIRONMENT_VARIABLES: &[EnvironmentVariableDeclaration] = &[
         kind: EnvironmentVariableKind::DefaultOnBoolean,
         help: "soldr alias of ZCCACHE_LOCK_WATCHDOG.",
     },
+    EnvironmentVariableDeclaration {
+        name: DIRECT_FALLBACK_ENV,
+        kind: EnvironmentVariableKind::DefaultOnBoolean,
+        help: "Disable transparent direct compiler fallback on daemon outage with 0, false, no or off.",
+    },
+    EnvironmentVariableDeclaration {
+        name: STRICT_DAEMON_ENV,
+        kind: EnvironmentVariableKind::OwnedBoolean,
+        help: "Refuse uncached direct compiler fallback when the daemon is unavailable or drops a request.",
+    },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -148,9 +165,10 @@ enum OwnedBoolean {
     DiagCwd,
     SummaryVerbose,
     LinkRetryDisable,
+    StrictDaemon,
 }
 
-const OWNED_BOOLEAN_COUNT: usize = 11;
+const OWNED_BOOLEAN_COUNT: usize = 12;
 
 /// One flag per [`OwnedBoolean`], so a polled switch warns once per process.
 static WARNED: [AtomicBool; OWNED_BOOLEAN_COUNT] =
@@ -170,6 +188,7 @@ impl OwnedBoolean {
             Self::DiagCwd => DIAG_CWD_ENV,
             Self::SummaryVerbose => SUMMARY_VERBOSE_ENV,
             Self::LinkRetryDisable => LINK_RETRY_DISABLE_ENV,
+            Self::StrictDaemon => STRICT_DAEMON_ENV,
         }
     }
 
@@ -296,6 +315,36 @@ pub fn link_retry_disabled() -> bool {
     OwnedBoolean::LinkRetryDisable.enabled()
 }
 
+/// True when `ZCCACHE_STRICT_DAEMON` forces strict daemon refusal instead of
+/// falling back to direct uncached compiler execution.
+#[must_use]
+pub fn strict_daemon_enabled() -> bool {
+    OwnedBoolean::StrictDaemon.enabled()
+}
+
+/// True when the wrapper may fall back to running the compiler directly
+/// (uncached, with a warning) on daemon outage or confirmed daemon death.
+/// Enabled by default; opt out via `ZCCACHE_DIRECT_FALLBACK=0` (or `false`,
+/// `no`, `off`) or `ZCCACHE_STRICT_DAEMON=1`.
+#[must_use]
+pub fn direct_fallback_enabled() -> bool {
+    direct_fallback_enabled_for(
+        std::env::var(DIRECT_FALLBACK_ENV).ok().as_deref(),
+        strict_daemon_enabled(),
+    )
+}
+
+#[must_use]
+pub(crate) fn direct_fallback_enabled_for(
+    direct_fallback_env: Option<&str>,
+    strict_daemon: bool,
+) -> bool {
+    if strict_daemon {
+        return false;
+    }
+    !lock_watchdog_disabled_by(direct_fallback_env)
+}
+
 /// True unless `ZCCACHE_NATIVE_CRASH_CAPTURE=0` temporarily opts the daemon
 /// out of native crash capture for one zccache release after re-enablement.
 #[must_use]
@@ -355,6 +404,7 @@ mod tests {
             NATIVE_CRASH_CAPTURE_ENV,
             LOCK_WATCHDOG_ENV,
             SOLDR_LOCK_WATCHDOG_ENV,
+            DIRECT_FALLBACK_ENV,
         ];
         assert_eq!(
             ENVIRONMENT_VARIABLES.len(),
@@ -388,6 +438,7 @@ mod tests {
             OwnedBoolean::DiagCwd,
             OwnedBoolean::SummaryVerbose,
             OwnedBoolean::LinkRetryDisable,
+            OwnedBoolean::StrictDaemon,
         ];
         assert_eq!(accessors.len(), OWNED_BOOLEAN_COUNT);
         for accessor in accessors {
@@ -460,6 +511,19 @@ mod tests {
         assert!(native_crash_capture_from_env_value(None));
         assert!(!native_crash_capture_from_env_value(Some("0")));
         assert!(native_crash_capture_from_env_value(Some("1")));
+    }
+
+    #[test]
+    fn direct_fallback_defaults_on_and_respects_opt_outs() {
+        assert!(direct_fallback_enabled_for(None, false));
+        assert!(direct_fallback_enabled_for(Some("1"), false));
+        assert!(direct_fallback_enabled_for(Some("true"), false));
+        assert!(!direct_fallback_enabled_for(Some("0"), false));
+        assert!(!direct_fallback_enabled_for(Some("false"), false));
+        assert!(!direct_fallback_enabled_for(Some("off"), false));
+        assert!(!direct_fallback_enabled_for(Some("no"), false));
+        assert!(!direct_fallback_enabled_for(None, true));
+        assert!(!direct_fallback_enabled_for(Some("1"), true));
     }
 
     #[test]

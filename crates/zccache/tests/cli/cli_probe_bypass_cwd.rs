@@ -142,6 +142,7 @@ fn run_probe(zccache: &Path, tool: &Path, fixture: &Fixture, args: &[&str]) -> O
         // fallback into the daemon-unavailable refusal (125, #1170), which is
         // exactly the outcome the routing assertion distinguishes from 0.
         .env("ZCCACHE_NO_SPAWN", "1")
+        .env("ZCCACHE_STRICT_DAEMON", "1")
         // An inherited `ZCCACHE_DISABLE` bypasses routing entirely (it is
         // evaluated before the chdir), and an inherited `ZCCACHE_ENDPOINT` is
         // honoured ahead of the cache dir and would point this test at someone

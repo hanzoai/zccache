@@ -1,0 +1,14 @@
+# Canonical CI/CD config for hanzoai/zccache — read by hanzoai/ci
+# (.hanzo/workflows/cicd.yml) and platform.hanzo.ai.
+#
+# Hanzo's maintained fork of zccache: resilient local compiler cache with
+# transparent direct-compiler fallback, zero-IPC rustc metadata probe bypass,
+# and graceful daemon shutdown handoff.
+
+test:
+  - name: core-tests
+    run: cargo test --locked --config 'build.rustc-wrapper=""' -p zccache-core --lib
+  - name: cli-core-tests
+    run: cargo test --locked --config 'build.rustc-wrapper=""' -p zccache-cli-core --all-features --lib -- wrap:: recovery::
+  - name: release-build
+    run: cargo build --locked --config 'build.rustc-wrapper=""' --release -p zccache --features zccache-bin --bin zccache

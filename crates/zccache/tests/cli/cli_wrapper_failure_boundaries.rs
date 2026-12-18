@@ -63,6 +63,7 @@ fn run_wrapper(
         .env("ZCCACHE_CACHE_DIR", cache_dir)
         .env("ZCCACHE_DAEMON_NAMESPACE", TEST_DAEMON_NAMESPACE)
         .env("ZCCACHE_NO_SPAWN", "1")
+        .env("ZCCACHE_STRICT_DAEMON", "1")
         // These tests assert that the refusal contract holds. They must not
         // inherit the sanctioned bypasses they exist to contrast against:
         // `ZCCACHE_DISABLE` and `ZCCACHE_PROBE_BYPASS` both passthrough-exec
@@ -179,6 +180,7 @@ fn daemon_answers(zccache: &Path, cache_dir: &Path) -> bool {
         .env("ZCCACHE_CACHE_DIR", cache_dir)
         .env("ZCCACHE_DAEMON_NAMESPACE", TEST_DAEMON_NAMESPACE)
         .env("ZCCACHE_NO_SPAWN", "1")
+        .env("ZCCACHE_STRICT_DAEMON", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -392,6 +394,7 @@ fn a_fresh_cache_root_never_needs_its_deploy_dir_tightened() {
         .env("ZCCACHE_CACHE_DIR", cache_dir.path())
         .env("ZCCACHE_DAEMON_NAMESPACE", TEST_DAEMON_NAMESPACE)
         .env("ZCCACHE_NO_SPAWN", "1")
+        .env("ZCCACHE_STRICT_DAEMON", "1")
         .env_remove("ZCCACHE_DISABLE")
         .output()
         .expect("run zccache status");

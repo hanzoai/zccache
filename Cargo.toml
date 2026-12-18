@@ -46,12 +46,12 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.15.29"
+version = "1.15.30"
 edition = "2021"
 rust-version = "1.95.0"
 license = "AGPL-3.0-only"
-repository = "https://github.com/zackees/zccache"
-homepage = "https://github.com/zackees/zccache"
+repository = "https://git.hanzo.ai/hanzoai/zccache"
+homepage = "https://git.hanzo.ai/hanzoai/zccache"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }

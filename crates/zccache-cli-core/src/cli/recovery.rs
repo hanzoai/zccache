@@ -30,12 +30,12 @@ pub(crate) const RECOVERY_BUDGET_ENV: &str = "ZCCACHE_RECOVERY_BUDGET_MS";
 const DEFAULT_RECOVERY_BUDGET: Duration = Duration::from_secs(30);
 
 /// First cool-down after the ladder is exhausted.
-const BREAKER_INITIAL_COOLDOWN: Duration = Duration::from_secs(60);
+const BREAKER_INITIAL_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Ceiling for the doubling cool-down. Long enough that a persistently broken
-/// host stops paying anything, short enough that a fixed host recovers without
-/// the user hunting for a file to delete.
-const BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// Ceiling for the doubling cool-down. Long enough to damp spawn storms on a
+/// broken host, short enough that builds resume caching quickly once a
+/// retiring daemon finishes or the host recovers.
+const BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Suffix of the breaker marker, alongside `<lock>.spawn` from #952.
 const BREAKER_MARKER_SUFFIX: &str = ".spawn-failed";
@@ -316,7 +316,10 @@ mod tests {
         open_breaker(&endpoint, "second");
         let marker = read_marker(&breaker_marker_path(&endpoint)).unwrap();
         assert_eq!(marker.consecutive_failures, 2);
-        assert_eq!(marker.cooldown_ms, 120_000);
+        assert_eq!(
+            marker.cooldown_ms,
+            (BREAKER_INITIAL_COOLDOWN * 2).as_millis() as u64
+        );
         clear_breaker(&endpoint);
     }
 
